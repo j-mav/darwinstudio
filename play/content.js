@@ -416,8 +416,8 @@
     trainUnit: "Run drills and field tuning to advance the unit.",
     levelUpUnit: "Level up a unit (+1 AP).",
     weaponUpgrade: "Improve a unit's weapons (+1 to roll).",
-    baseLevelTwo: "+1 unit slot, unlock vehicles.",
-    baseLevelThree: "+1 unit slot, allows upgrades past lvl 10.",
+    baseLevelTwo: "+1 unit slot, +1 to encounter rolls, unlock vehicles.",
+    baseLevelThree: "+1 unit slot, +1 to encounter rolls, allows upgrades past lvl 10.",
     solarPanel: "Reduce energy demand and free up fuel reserves (+1 gas per turn).",
     solarPanelOwned: "Panels are live. Fuel lines stay topped.",
     binocs: "Field-issue optics that widen every patrol's scan.",
@@ -429,17 +429,47 @@
   };
 })(window);
 
+(function attachDam(global) {
+  global.ContentLibrary = global.ContentLibrary || {};
+  global.ContentLibrary.Dam = {
+    intro: [
+      "Green hills, falling water, and not a soul on the parapet. After everything you've gone through, the quiet is the part you trust least.",
+      "You study the dam through the binoculars, then study it again. No smoke, no lookouts, no footprints. Everything you built has led to this wall.",
+      "Water thunders through the open gates below. The door to the control room hangs open, dark inside, like it has been expecting company.",
+    ],
+    win: [
+      "You work through the galleries one tripwire at a time until there are none left. The control room door swings open. Nobody cheers. You can hear the water.",
+      "The last charge comes apart in your hands, wires cut, still cold. Beyond it there is only a stairwell, a ring of keys, and daylight. The dam is yours.",
+    ],
+    lose: [
+      "A tripwire you never saw takes out the walkway and half your packs with it. Whoever left this dam did not want it found. You cannot take it today.",
+      "The stairwell is rigged from top to bottom. The first charge is a warning, the second is not. You crawl out coughing dust, with the dam still out of reach.",
+      "Someone wired the control room door to a shelf of old mining charges. You keep your fingers. The supplies you set down beside it are gone.",
+      "Pressure plates, all along the gallery, under a century of dust. You find the third one with your boot. Getting everyone out costs the rest of the day.",
+      "Fishing line, tin cans, and a shotgun bolted to a chair. The builder of this trap is long dead and still a better shot than you. You fall back to the trees.",
+      "The floor of the turbine hall was sawn through years ago, then swept clean to hide it. You haul each other out of the dark. Your food and water stay down there.",
+      "A valve turns on its own and the tunnel starts to fill. It was never a leak. You swim out with whatever is still strapped to you, and the dam keeps its doors shut.",
+      "The keys were hanging right there on the hook, which should have told you something. The blast rolls out over the water. You leave poorer and harder of hearing.",
+      "Spikes under the leaves, wire at the neck, and a hand-painted sign that says WELCOME. You turn around while turning around is still an option.",
+      "You disarm four traps and feel good about it. The fifth was watching you do it. The way in comes down behind you, and the dam will have to wait.",
+    ],
+  };
+})(window);
+
 (function attachHowToPlay(global) {
   const HOW_TO_PLAY_TEXT = `HOW TO PLAY: From Rust 'Til Dawn
 
 OBJECTIVE
 Establish a thriving outpost by securing settlements, gathering supplies, and pushing back hostile forces. Balance exploration with resource management to survive.
-Your #1 goal is to make it to any of the Great Dams, far in the East.
+Your #1 goal is to reach any of the Great Dams, far in the East, and take it.
+The dams are abandoned, but booby-trapped. Roll a d20: 15 or higher, bonuses included, takes the dam over. If the traps stop you, you lose food, water and all AP. Try again next turn.
+- Dam bonuses: weapon +1 per upgrade (max 5), base +2 per level above 1, settlements +1 per two held (max 4), vehicle +4.
+- Encounter bonuses: weapon +1 per upgrade, base +1 per level above 1, vehicle +4 in battles.
 The game is over should your stockpile of food or water reach 0. 
 
 CORE MECHANICS
 - Resources: Track Chits (currency), Food, Water, Gas, Wood, and Components. Manage Action Points (AP) to execute orders each turn.
-- Send soldiers or vehicles to explore the fog-shrouded map. Movement costs AP; vehicles also consume Gas.
+- Send soldiers or vehicles to explore the fog-shrouded map. Movement costs AP; vehicles are faster and have 7 AP instead of 5, but also consume Gas.
 - Units move faster on flat, urban terrain. Vehicles handle slopes faster, while soldiers handle dense vegetation better.
 - Most actions resolve with d20 or d6 rolls. Your roll + bonuses must meet or exceed the difficulty target. High rolls succeed; low rolls risk injury or failure.
 - Random events trigger while exploring: hostile battles, abandoned camps for rest, treasure chests, and strange phenomena.
@@ -454,8 +484,9 @@ SETTLEMENTS & EXPANSION
 TIPS FOR SURVIVAL
 - Upgrade units to improve roll bonuses and AP capacity.
 - Units will die if they run out of food or water; keep an eye on this. 
-- Remember to regularly fast travel back to base and unload wasteland goodies to enable upgrades, and stock up on food and water. This is enabled as a move order from an owned settlement.
+- Fast travel home regularly to unload wasteland goodies, pay for upgrades, and stock up on food and water. Wood, components, gas and any chits above 10 go into the stockpile as soon as a unit arrives at Outpost 06; vehicles keep their gas. Move a unit onto any settlement you own, then pick a destination under Fast Travel in its orders list. The jump is instant but uses up its remaining AP, so make it the unit's last move of the turn.
 - Difficulty scales over time (every 8 turns) as the wasteland grows harsher.
+- Your score drops with every turn and minute. Settlements, base levels and surviving units add to it.
 
 HARDCORE MODE
 - Enable it from the title screen to play without saves or loads.
@@ -5335,11 +5366,11 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       ]
     },
     {
-      spritelabel: "poi-5",
+      spritelabel: "poi-4",
       entries: [
         {
           roll: 2,
-          narrative: "A small pile of preserved produce sits abandoned. You chew carefully, teeth sinking into leathery skins. It’s barely worth the effort, but your fire will burn tonight.",
+          narrative: "A scatter of broken branches is all this place has to give. Most of it crumbles in your hands. You keep the few sticks that might still hold a flame.",
           outcome: "wood,1"
         }
       ]
@@ -5349,7 +5380,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 3,
-          narrative: "A mixed plate of preserved meats and rations lies scattered. You siphon grease and rendered fat into a cracked container, imagining engines instead of meals.",
+          narrative: "Two fuel cans lie behind a burned-out pump, tipped over and mostly drained. You pour one into the other and shake out the last drops. It won’t get you far, but it’ll get you somewhere.",
           outcome: "gas,2"
         }
       ]
@@ -5359,7 +5390,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 4,
-          narrative: "An enormous mound of food scraps hides more than calories. You dig deep and find wiring, sensors, and old packaging tech tangled together like fossils.",
+          narrative: "Loops of colored wire lie half-buried in the grit, ripped out of some wall years ago. You coil up the lengths that haven’t corroded. Good copper is worth the scraped knuckles.",
           outcome: "components,3"
         }
       ]
@@ -5369,12 +5400,12 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 5,
-          narrative: "A bundle of dry sticks and broken boards shelters a sealed canteen beneath it. The water tastes metallic, but it’s clean enough to trust.",
+          narrative: "Two sealed bottles have rolled under a rusted car seat. The water tastes of plastic and old summers, but the caps never broke. You take one mouthful and pack the rest.",
           outcome: "water,3"
         },
       ]
     },    {
-      spritelabel: "poi-19",
+      spritelabel: "poi-5",
       entries: [
         {
           roll: 6,
@@ -5394,7 +5425,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       ]
     },
     {
-      spritelabel: "poi-4",
+      spritelabel: "poi-7",
       entries: [
         {
           roll: 8,
@@ -5457,7 +5488,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 14,
-          narrative: "An impressive water depot fills the ruin. Wooden pallets and braces hold the weight. You dismantle what you can and load up.",
+          narrative: "Thick trunks lie where a logging crew dropped them, bark still on and dry to the core. Whoever felled them never came back. You load up until the straps creak.",
           outcome: "wood,10"
         }
       ]
@@ -5477,7 +5508,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 16,
-          narrative: "Three pristine bottles sit beside a small filtration unit. You salvage the circuitry with care; this tech survived for a reason.",
+          narrative: "A repair shop has spilled into the street: a dead television, a circuit board as long as your arm, boxes of parts still in their wrappers. You strip the good pieces and leave the screen staring at the sky.",
           outcome: "components,9"
         }
       ]
@@ -5487,7 +5518,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 17,
-          narrative: "A pile of retro terminals and dead screens hums faintly. Coolant tanks nearby still hold clean water. You drain everything.",
+          narrative: "Blue drums and rows of jugs stand in the shade of a relief station nobody came back to. The seals are intact. You fill everything you own, then drink until your stomach aches.",
           outcome: "water,12"
         }
       ]
@@ -5497,7 +5528,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 18,
-          narrative: "Several large barrels surround a jury-rigged pump. The motor still runs. You drain fuel residue and repurpose it for travel.",
+          narrative: "A mountain of fuel cans and drums marks the spot where a convoy died. Most are empty, and you knock on every one to find out. The ones that thud instead of ring come with you.",
           outcome: "gas,10"
         }
       ]
@@ -5507,7 +5538,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       entries: [
         {
           roll: 19,
-          narrative: "A toolbox surrounded by spare parts also hides emergency rations vacuum-sealed against time itself. They taste like history and salt.",
+          narrative: "You smell it before you see it: a trader’s whole haul, heaped up and abandoned. Corn, bread, smoked meat, fruit still firm. Nobody leaves this much food willingly, so you pack fast and keep looking over your shoulder.",
           outcome: "food,10"
         }
       ]
@@ -5585,7 +5616,7 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
     {
       id: "home-loadout",
       title: "Loadout",
-      body: "The loadout screen is where you adjust and choose how your units gear up for the wasteland. It is also where they transfer scavenged items back to the base stockpile after an outing; make sure to come back every now and then to do so.",
+      body: "The loadout screen is where you adjust and choose how your units gear up for the wasteland. Scavenged wood, components, gas and spare chits go into the base stockpile automatically when a unit returns to Outpost 06, so make sure to come back every now and then.",
       dim: false
     },
     {
@@ -5601,10 +5632,16 @@ This is our story, the story of Outpost 06 in what remains of Oakland, Californi
       dim: false
     },
     {
+      id: "fast-travel",
+      title: "Fast Travel",
+      body: "Your lifeline. When a unit stands on any settlement you own, its orders list shows your other settlements under Fast Travel, with Outpost 06 highlighted at the top. Pick one to jump there instantly. It uses up that unit's remaining action points, so do it last: finish exploring, jump home to unload and resupply, then end the turn.",
+      dim: false
+    },
+    {
       id: "how-to",
       target: "#howToBtn",
       title: "How to Play",
-      body: "The How to Play button contains more instructions on how the game works, should you need them. Good luck, Wastelander.",
+      body: "The How to Play button contains more instructions on how the game works, should you need them. You can replay this tutorial from there too. Good luck, Wastelander.",
       dim: true,
       spotlightPadding: 10,
       spotlightRadius: 12

@@ -204,6 +204,26 @@ Assault system: main.js (AssaultBattle and related battle helpers).
               <button id="battleReturnBtn" class="primary">Back to map</button>
             </div>
           </div>
+          <div id="damOverlay" class="camp-overlay dam-overlay hidden">
+            <canvas id="damCanvas" aria-hidden="true"></canvas>
+            <div id="damTitle" class="settlement-title hidden"></div>
+            <div class="camp-top dam-top">
+              <div id="damDiceWrapper" class="camp-dice-wrapper dam-dice-wrapper">
+                <div id="damDiceGlow" class="camp-dice-glow dam-dice-glow" aria-hidden="true"></div>
+                <div id="damDiceHost" class="camp-dice-host dam-dice-host"></div>
+                <div id="damDiceValue" class="camp-dice-value dam-dice-value"></div>
+              </div>
+            </div>
+            <div id="damMessage" class="loading-box encounter-message camp-message dam-message">
+              <div class="loading-text"></div>
+              <div id="damBriefing" class="dam-briefing"></div>
+              <button id="damReturnBtn" class="primary hidden" type="button">Back to map</button>
+              <div id="damActions" class="dam-actions">
+                <button id="damExploreBtn" class="primary" type="button">Explore</button>
+                <button id="damRetreatBtn" class="secondary" type="button">Turn back</button>
+              </div>
+            </div>
+          </div>
           <div id="settlementOverlay" class="camp-overlay settlement-overlay hidden">
             <canvas id="settlementCanvas" aria-hidden="true"></canvas>
             <div id="settlementTitle" class="settlement-title hidden"></div>
@@ -268,12 +288,6 @@ Assault system: main.js (AssaultBattle and related battle helpers).
                       </div>
                       <div class="home-loadout-actions">
                         <button id="homeLoadoutApplyBtn" class="primary">Apply</button>
-                        <button
-                          id="homeLoadoutUnloadBtn"
-                          class="secondary"
-                          type="button"
-                          data-tooltip="Transfer scavenged resources to base (gas, wood, components)."
-                        >Unload</button>
                       </div>
                     </div>
                   </div>
@@ -341,7 +355,12 @@ Assault system: main.js (AssaultBattle and related battle helpers).
         <input type="checkbox" id="liveScoreToggle" checked>
         <span class="tour-skip-label">Show live score</span>
       </label>
+      <label class="menu-toggle-row menu-volume-row">
+        <span class="tour-skip-label">Effects volume</span>
+        <input type="range" id="sfxVolumeSlider" min="0" max="1" step="0.01" value="0.35">
+      </label>
       <div class="settings-actions">
+        <button id="menuReplayTourBtn" class="secondary replay-tour-btn" type="button">Replay Tutorial</button>
         <button id="restartRunBtn" class="secondary" type="button">Restart</button>
         <button id="quitToMenuBtn" class="secondary" type="button">Quit to Main Menu</button>
         <button id="quitToOsBtn" class="secondary" type="button">Quit to OS</button>
@@ -358,6 +377,7 @@ Assault system: main.js (AssaultBattle and related battle helpers).
     </div>
     <div id="howToBody" class="window-body howto-window-body"></div>
     <div class="window-footer">
+      <button id="howToReplayTourBtn" class="secondary replay-tour-btn" type="button">Replay Tutorial</button>
       <button id="closeHowToFooterBtn" class="secondary" type="button">Close</button>
     </div>
   </div>
@@ -495,6 +515,13 @@ Assault system: main.js (AssaultBattle and related battle helpers).
         <button id="devShowSpinBtn" class="secondary">Spin (Radio Fremont)</button>
         <button id="devTriDiceBtn" class="secondary">Tri-Color Dice</button>
       </div>
+      <div class="dev-subtitle">Explore dam (results are real)</div>
+      <div class="dev-mini-buttons">
+        <button id="devShowDamBtn" class="secondary">Dam</button>
+        <button id="devShowDamMaxBtn" class="secondary">Max bonuses</button>
+        <button id="devShowDamWinBtn" class="secondary">Rolls a 20</button>
+        <button id="devShowDamLoseBtn" class="secondary">Rolls a 1</button>
+      </div>
       <div class="dev-subtitle">Intro story</div>
       <label class="dev-toggle">
         <input type="checkbox" id="devStoryToggle">
@@ -540,6 +567,7 @@ Assault system: main.js (AssaultBattle and related battle helpers).
                   <button id="musicPrevBtn" class="music-control-btn" type="button" aria-label="Previous track">&#x23EE;&#xFE0E;</button>
                   <button id="musicPlayPauseBtn" class="music-control-btn primary-toggle" type="button" aria-label="Play music">&#x23EF;</button>
                   <button id="musicNextBtn" class="music-control-btn" type="button" aria-label="Next track">&#x23ED;&#xFE0E;</button>
+                  <button id="musicMuteBtn" class="music-control-btn" type="button" aria-label="Mute music" aria-pressed="false">&#x1F50A;&#xFE0E;</button>
                 </div>
                 <input id="musicVolumeSlider" class="music-volume-slider" type="range" min="0" max="1" step="0.01" value="0.35" orient="vertical" aria-label="Music volume">
               </div>
@@ -614,7 +642,7 @@ Assault system: main.js (AssaultBattle and related battle helpers).
       <div id="titleLoadingIndicator" class="loading-box title-loading-indicator hidden">
         <div class="loading-text">L O A D I N G<span class="loading-dots"><i></i><i></i><i></i></span></div>
       </div>
-      <div id="titleVersion" class="title-version">v. 0.9146</div>
+      <div id="titleVersion" class="title-version">v. 0.9147</div>
       <a id="titleBrand" class="title-brand" href="https://j-mav.github.io/darwinstudio/" target="_blank" rel="noopener noreferrer" title="Darwin Studio">
         <img src="assets/images/brand/darwin-studio.svg" width="131" height="42" alt="Darwin Studio">
       </a>

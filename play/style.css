@@ -613,6 +613,7 @@ body.tour-open { overflow: hidden; }
 .poi-message,
 .random-message,
 .battle-message,
+.dam-message,
 #craftDetails {
   font-family: "Pixel Times", "Times New Roman", serif;
 }
@@ -2733,6 +2734,86 @@ body.tour-open { overflow: hidden; }
   white-space: pre-wrap;
 }
 
+/* The panel is tall here: slightly smaller type keeps the die and the art clear of it. */
+.dam-top { bottom: 46%; }
+.dam-message {
+  bottom: 16px;
+  padding: 10px 16px;
+  gap: 8px;
+}
+.dam-message .loading-text {
+  font-size: 14px;
+  line-height: 1.35;
+  letter-spacing: 0.03em;
+  text-transform: none;
+  white-space: pre-wrap;
+}
+.dam-message .scene-narrative,
+.dam-message .scene-outcome,
+.dam-message .scene-bonus {
+  margin: 0;
+  min-height: 0;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.dam-message .scene-narrative { padding: 7px 10px; }
+.dam-message .scene-outcome { padding: 5px 10px; }
+.dam-message .scene-bonus {
+  padding: 0;
+  font-size: 11px;
+}
+.dam-message button {
+  padding: 7px 13px;
+  font-size: 13px;
+}
+.dam-message button.hidden,
+.dam-briefing.hidden,
+.dam-actions.hidden { display: none; }
+.dam-briefing { width: 100%; }
+.dam-bonuses-title {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--glow);
+}
+.dam-bonuses {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.dam-bonus {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 3px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-family: "Share Tech Mono", "Courier New", monospace;
+  line-height: 1.25;
+  color: var(--muted);
+}
+.dam-bonus-label,
+.dam-bonus-detail { font-size: 10px; }
+.dam-bonus-value { font-size: 15px; }
+.dam-bonus.is-positive { border-color: rgba(116, 255, 141, 0.45); }
+.dam-bonus.is-positive .dam-bonus-value { color: var(--glow); }
+.dam-bonus.is-negative .dam-bonus-value { color: #ff8a7f; }
+.dam-target {
+  margin-top: 7px;
+  font-size: 13px;
+  text-align: center;
+  color: #d8ffe1;
+}
+.dam-actions {
+  display: flex;
+  gap: 10px;
+}
+
 .scene-narrative,
 .scene-outcome,
 .scene-bonus {
@@ -2826,6 +2907,7 @@ body.tour-open { overflow: hidden; }
   color: rgba(160, 220, 170, 0.8);
   margin-top: 6px;
 }
+.squad-move-label:first-child { margin-top: 0; }
 
 .squad-move-list button {
   width: 100%;
@@ -2833,6 +2915,60 @@ body.tour-open { overflow: hidden; }
   color: #baf7c7;
   border-color: rgba(120, 255, 160, 0.4);
   box-shadow: 0 8px 18px rgba(55, 140, 90, 0.35);
+}
+
+.squad-move-list .fast-travel-home {
+  border-color: var(--glow);
+  box-shadow: 0 0 0 1px rgba(116, 255, 141, 0.35), 0 0 12px rgba(116, 255, 141, 0.35);
+}
+.squad-move-list .fast-travel-home:hover {
+  box-shadow: 0 0 0 1px rgba(116, 255, 141, 0.6), 0 0 18px rgba(116, 255, 141, 0.55);
+}
+/* The hint's line is always reserved, so the list does not shift when it fades in. */
+.fast-travel-home .fast-travel-label {
+  display: block;
+  transform: translateY(7px);
+  transition: transform 0.15s ease;
+}
+.fast-travel-home-hint {
+  display: block;
+  height: 14px;
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.04em;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.fast-travel-home:hover .fast-travel-label,
+.fast-travel-home:focus-visible .fast-travel-label { transform: none; }
+.fast-travel-home:hover .fast-travel-home-hint,
+.fast-travel-home:focus-visible .fast-travel-home-hint { opacity: 0.8; }
+
+/* Prompt over the map; stays below the scene overlays and never takes clicks. */
+.field-notice {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  z-index: 21;
+  max-width: min(460px, 60%);
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--glow);
+  background: rgba(9, 16, 10, 0.94);
+  color: #d8ffe1;
+  font-family: "Share Tech Mono", "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, -8px);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+  box-shadow: 0 0 14px rgba(116, 255, 141, 0.3);
+}
+.field-notice.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
 }
 
 .fast-travel-tooltip {
@@ -3226,6 +3362,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
   justify-content: flex-end;
   padding: 10px 12px 12px;
 }
+.window-footer .replay-tour-btn { margin-right: auto; }
 .window-body hr {
   margin-bottom: 1.75rem;
 }
@@ -3568,6 +3705,21 @@ button:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
   display: flex;
   align-items: center;
   justify-content: center;
+}
+#musicMuteBtn.is-muted {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.menu-volume-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.menu-volume-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: var(--glow);
 }
 .music-bottom-row > .music-volume-slider {
   margin-left: 6px;

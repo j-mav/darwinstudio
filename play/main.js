@@ -595,24 +595,25 @@ const STATIC_FETCH_SESSION_CACHE = new Map();
 const STATIC_IMAGE_WARM_CACHE = new Map();
 const musicUiHooks = {
   onPlayStateChange: null,
+  onMuteChange: null,
 };
 const DEFAULT_MUSIC_VOLUME = 0.35;
 let musicWidgetControlsAttached = false;
 
-function readStoredMusicVolume() {
+function readStoredVolume(key) {
   if (typeof window === "undefined" || !window.localStorage) return null;
-  const raw = window.localStorage.getItem("musicVolume");
+  const raw = window.localStorage.getItem(key);
   if (!raw) return null;
   const parsed = parseFloat(raw);
   if (!Number.isFinite(parsed)) return null;
   return Math.min(1, Math.max(0, parsed));
 }
 
-function persistMusicVolume(value) {
+function persistVolume(key, value) {
   if (typeof window === "undefined" || !window.localStorage) return;
   const clamped = Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
   try {
-    window.localStorage.setItem("musicVolume", clamped.toString());
+    window.localStorage.setItem(key, clamped.toString());
   } catch (_) {
     // storage full or unavailable; the setting just won't persist
   }
@@ -1098,7 +1099,13 @@ const SAVE_STORAGE_KEY = "frtd.saveSlots.v1";
 const HIGH_SCORES_KEY = "frtd.highScores.v1";
 const RESTART_PAYLOAD_KEY = "frtd.restartPayload.v1";
 const HARDCORE_SCORE_BONUS = 2000;
-const PER_TURN_SCORE_PENALTY = 200;
+// Medium starts at SCORE_BASE; what a run builds adds up to SCORE_GROWTH_MAX on top. A
+// typical developed run earns about SCORE_GROWTH_TYPICAL.
+const SCORE_BASE = 8500;
+const SCORE_GROWTH_TYPICAL = 1500;
+const SCORE_GROWTH_MAX = 2500;
+const SCORE_GROWTH_POINTS = { largeSettlement: 100, smallSettlement: 25, baseLevel: 400, extraUnit: 150 };
+const PER_TURN_SCORE_PENALTY = 100;
 const LIVE_SCORE_TICK_MS = 20000;
 const PER_TICK_SCORE_PENALTY = 20;
 const SCORE_SMOOTHING_THRESHOLD = 1000;
@@ -1275,6 +1282,18 @@ function advancedSliderScoreFactor(value, min, defaultVal, max) {
   return clampNumber(1 - 0.1 * t, 0.9, 1.1, 1);
 }
 
+// Score points for what the run has built: settlements held, base levels gained and
+// living units beyond the first.
+function getRunGrowthPoints(state) {
+  const owned = (entry) => entry?.owner === "player" && entry.id !== "home";
+  const points = SCORE_GROWTH_POINTS;
+  const total = (state?.nodes || []).filter(owned).length * points.largeSettlement
+    + (state?.smallSettlements || []).filter(owned).length * points.smallSettlement
+    + Math.max(0, (state?.baseLevel || 1) - 1) * points.baseLevel
+    + Math.max(0, countLivingRangerUnits(state) - 1) * points.extraUnit;
+  return Math.min(SCORE_GROWTH_MAX, total);
+}
+
 function computeRunScore(entry = {}) {
   const difficultyKey = DIFFICULTY_PRESETS[entry.difficultyKey] ? entry.difficultyKey : "medium";
   const difficultyFactor = { low: 0.5, medium: 1, high: 1.5 }[difficultyKey] || 1;
@@ -1297,7 +1316,11 @@ function computeRunScore(entry = {}) {
       ADVANCED_SPEED_SLIDER_MAX
     );
   const turnsTaken = Math.max(0, Number(entry.turnsTaken) || 0);
-  const raw = Math.round(10000 * difficultyFactor * settlementFactor * speedFactor);
+  // Entries recorded without growth points predate them and count as a typical run.
+  const growthPoints = entry.growthPoints == null
+    ? SCORE_GROWTH_TYPICAL
+    : clampNumber(entry.growthPoints, 0, SCORE_GROWTH_MAX, 0);
+  const raw = Math.round((SCORE_BASE + growthPoints) * difficultyFactor * settlementFactor * speedFactor);
   const totalPenalty = turnsTaken * PER_TURN_SCORE_PENALTY + ticksElapsed * PER_TICK_SCORE_PENALTY;
   const linearScore = raw - totalPenalty;
   let scoreBeforeBonus;
@@ -1364,6 +1387,7 @@ function getLiveRunScore(state) {
     unitSpeedSlider: state.advancedDifficulty?.unitSpeedSlider,
     hardcore: state.hardcore,
     turnsTaken: Math.max(0, (state.turn || 1) - 1),
+    growthPoints: getRunGrowthPoints(state),
   });
 }
 
@@ -1597,6 +1621,7 @@ function buildSaveSnapshot(state) {
     dams,
     forceFullApNextTurn: state.forceFullApNextTurn,
     fastTravelTooltipSeen: state.fastTravelTooltipSeen,
+    packNoticesOn: state.packNoticesOn,
     hasStartedTurns: state.hasStartedTurns,
     runStartedAt: state.runStartedAt,
     elapsedRunMs: getRunElapsedMs(state),
@@ -1705,6 +1730,7 @@ function applySaveSnapshot(snapshot) {
   state.visibleNodes = new Set(safe.visibleNodes || []);
   state.forceFullApNextTurn = !!safe.forceFullApNextTurn;
   state.fastTravelTooltipSeen = !!safe.fastTravelTooltipSeen;
+  if (typeof safe.packNoticesOn === "boolean") state.packNoticesOn = safe.packNoticesOn;
   state.hasStartedTurns = !!safe.hasStartedTurns;
   state.savedCamera = safe.camera || null;
   state.refreshVisibility();
@@ -1988,7 +2014,7 @@ function setupSaveWidget(state) {
     updateRegionModal(activeState, null);
     refreshRangerPaneScene(activeState, { forceRebuild: true });
     updateTurnLabel(activeState);
-    updateMusicEnablement();
+    startMusic();
     applySoundSettingsToDiceScenes(true);
     if (activeState.savedCamera) {
       applySavedCameraState(activeState.savedCamera);
@@ -2067,20 +2093,29 @@ function setupSaveWidget(state) {
 }
 
 let MUSIC_TRACKS = [];
-const MUSIC_VOLUME = readStoredMusicVolume() ?? DEFAULT_MUSIC_VOLUME;
+const MUSIC_VOLUME_KEY = "musicVolume";
+const MUSIC_VOLUME = readStoredVolume(MUSIC_VOLUME_KEY) ?? DEFAULT_MUSIC_VOLUME;
+
+const MUSIC_MUTED_KEY = "musicMuted";
 
 const musicState = {
+  mixer: undefined, // { context, master }; null when Web Audio is unavailable
+  decks: [],
+  deck: null, // the deck being heard; `audio` is its element
   audio: null,
+  levels: {},
   order: [],
+  nextOrder: null,
   idx: -1,
   playing: false,
   userPaused: false,
+  pausedByGame: false,
+  pausedByHiding: false,
+  leavingPage: false,
   volume: MUSIC_VOLUME,
-  enabled: true,
-  preloaded: false,
-  preloadedFirst: false,
-  preloadedClips: [],
-  firstTrackListenerAttached: false,
+  muted: readStoredToggle(MUSIC_MUTED_KEY, false),
+  failures: 0,
+  preloadTimer: null,
   currentTrack: null,
   userSeekingProgress: false,
 };
@@ -2196,36 +2231,26 @@ function isValidMusicFile(name) {
 
 function loadMusicTrackList() {
   if (musicListPromise) return musicListPromise;
-  musicListPromise = fetch("music/index.json")
-    .then((res) => {
-      if (!res.ok) throw new Error(`music index ${res.status}`);
-      return res.json();
-    })
-    .then((payload) => {
-      const tracks = Array.isArray(payload)
+  // Without the levels the tracks still play, just not evened out.
+  const levels = fetch("music/levels.json").then((res) => (res.ok ? res.json() : {})).catch(() => ({}));
+  const list = fetch("music/index.json").then((res) => {
+    if (!res.ok) throw new Error(`music index ${res.status}`);
+    return res.json();
+  });
+  musicListPromise = Promise.all([list, levels])
+    .then(([payload, trackLevels]) => {
+      MUSIC_TRACKS = Array.isArray(payload)
         ? payload
           .map((item) => (typeof item === "string" ? item.trim() : ""))
           .filter((name) => isValidMusicFile(name))
         : [];
-      MUSIC_TRACKS = tracks;
-      musicState.order = [];
-      musicState.idx = -1;
-      musicState.preloaded = false;
-      musicState.preloadedFirst = false;
-      musicState.firstTrackListenerAttached = false;
-      musicState.preloadedClips.length = 0;
-      return tracks;
+      musicState.levels = trackLevels || {};
+      return MUSIC_TRACKS;
     })
     .catch((err) => {
       console.warn("Failed to load music index:", err);
       musicListPromise = null;
       MUSIC_TRACKS = [];
-      musicState.order = [];
-      musicState.idx = -1;
-      musicState.preloaded = false;
-      musicState.preloadedFirst = false;
-      musicState.firstTrackListenerAttached = false;
-      musicState.preloadedClips.length = 0;
       return [];
     });
   return musicListPromise;
@@ -2240,247 +2265,337 @@ function shuffleOrder(tracks = []) {
   return list;
 }
 
+// The next shuffle is drawn ahead of time so its first track can be preloaded. It never
+// starts with the track that is playing now.
+function getUpcomingMusicOrder() {
+  if (!musicState.nextOrder) {
+    const order = shuffleOrder(MUSIC_TRACKS);
+    if (order.length > 1 && order[0] === musicState.currentTrack) order.push(order.shift());
+    musicState.nextOrder = order;
+  }
+  return musicState.nextOrder;
+}
+
+function peekNextTrack() {
+  return musicState.order[musicState.idx + 1] || getUpcomingMusicOrder()[0] || null;
+}
+
 function pickNextTrack() {
   if (!MUSIC_TRACKS.length) return null;
-  if (!musicState.order.length) {
-    musicState.order = shuffleOrder(MUSIC_TRACKS);
-    musicState.idx = 0;
-    return musicState.order[0];
-  }
-  if (musicState.idx < 0) {
-    musicState.idx = 0;
-    return musicState.order[0];
-  }
   musicState.idx += 1;
   if (musicState.idx >= musicState.order.length) {
-    musicState.order = shuffleOrder(MUSIC_TRACKS);
+    musicState.order = getUpcomingMusicOrder();
+    musicState.nextOrder = null;
     musicState.idx = 0;
   }
   return musicState.order[musicState.idx];
 }
 
+// Stays on the first track of the shuffle: there is nothing before it to go back to.
 function pickPreviousTrack() {
   if (!MUSIC_TRACKS.length) return null;
-  if (!musicState.order.length) {
-    musicState.order = shuffleOrder(MUSIC_TRACKS);
-    musicState.idx = musicState.order.length - 1;
-    return musicState.order[musicState.idx] || null;
-  }
-  musicState.idx -= 1;
-  if (musicState.idx < 0) {
-    musicState.order = shuffleOrder(MUSIC_TRACKS);
-    musicState.idx = musicState.order.length - 1;
-  }
-  return musicState.order[musicState.idx] || null;
+  if (!musicState.order.length) return pickNextTrack();
+  musicState.idx = Math.max(0, musicState.idx - 1);
+  return musicState.order[musicState.idx];
 }
+
+// ── Playback ── Two decks (an <audio> element and a gain each) take turns, so a track can
+// fade in while the last one fades out and the next one can load ahead of time. Both run
+// into one master gain that holds the volume slider and mute. The browser's own play and
+// pause events are the source of truth for the button, so media keys keep it in step.
+const MUSIC_CROSSFADE_S = 2;
+const MUSIC_SKIP_FADE_S = 0.4;
+const MUSIC_PRELOAD_DELAY_MS = 4000;
+const MUSIC_RESTART_AFTER_S = 3;
+const MUSIC_MAX_FAILURES = 5;
 
 // Bumped whenever a new source is requested, so a play() promise rejected because a
 // newer track replaced it cannot mark that newer track as stopped.
 let musicPlayRequestId = 0;
 
-function ensureMusicAudio() {
-  if (musicState.audio) return musicState.audio;
-  const audio = new Audio();
-  audio.loop = false;
-  audio.preload = "auto";
-  audio.addEventListener("ended", () => {
-    musicState.playing = false;
-    musicUiHooks.onPlayStateChange?.(false);
-    if (musicState.enabled) {
-      startMusic();
+function getMusicMixer() {
+  if (musicState.mixer !== undefined) return musicState.mixer;
+  musicState.mixer = null;
+  const Context = window.AudioContext || window.webkitAudioContext;
+  // A page opened from disk may not route <audio> through Web Audio: it would be silent.
+  if (Context && window.location.protocol !== "file:") {
+    try {
+      const context = new Context();
+      const master = context.createGain();
+      master.connect(context.destination);
+      musicState.mixer = { context, master };
+    } catch (err) {
+      console.warn("Music mixer unavailable; playing without fades.", err);
     }
-  });
-  audio.addEventListener("timeupdate", refreshMusicProgressUI);
-  audio.addEventListener("loadedmetadata", refreshMusicProgressUI);
-  audio.addEventListener("durationchange", refreshMusicProgressUI);
-  audio.addEventListener("pause", persistMusicState);
-  audio.addEventListener("play", persistMusicState);
-  musicState.audio = audio;
-  return audio;
+  }
+  applyMusicMasterVolume();
+  return musicState.mixer;
 }
 
-function playTrack(track) {
-  if (!track) return;
-  const audio = ensureMusicAudio();
-  const src = `music/${encodeURIComponent(track)}`;
-  audio.src = src;
-  audio.volume = musicState.volume;
-  audio.currentTime = 0;
-  musicState.playing = true;
-  musicState.userPaused = false;
-  musicState.currentTrack = track;
+function applyMusicMasterVolume() {
+  const volume = musicState.muted ? 0 : musicState.volume;
+  if (musicState.mixer) {
+    musicState.mixer.master.gain.value = volume;
+    return;
+  }
+  musicState.decks.forEach((deck) => {
+    deck.audio.volume = Math.min(1, volume * getMusicTrackGain(deck.track));
+  });
+}
+
+// Evens out the loudness of the tracks. Measured by scripts/measure-music-levels.js.
+function getMusicTrackGain(track) {
+  const db = Number(musicState.levels?.[track]);
+  return Number.isFinite(db) ? 10 ** (db / 20) : 1;
+}
+
+function fadeMusicDeck(deck, level, seconds) {
+  if (!deck.gain) return;
+  const now = musicState.mixer.context.currentTime;
+  const param = deck.gain.gain;
+  const from = param.value;
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(from, now);
+  param.linearRampToValueAtTime(level, now + Math.max(0.01, seconds));
+}
+
+function createMusicDeck() {
+  const audio = new Audio();
+  audio.preload = "auto";
+  const deck = { audio, gain: null, track: null, startAt: 0, stopTimer: null };
+  const mixer = getMusicMixer();
+  if (mixer) {
+    deck.gain = mixer.context.createGain();
+    deck.gain.gain.value = 0;
+    mixer.context.createMediaElementSource(audio).connect(deck.gain);
+    deck.gain.connect(mixer.master);
+  }
+  // A deck that is fading out or preloading must not drive the controls.
+  const whenCurrent = (handler) => () => {
+    if (musicState.deck === deck) handler();
+  };
+  audio.addEventListener("loadedmetadata", () => {
+    if (deck.startAt > 0 && deck.startAt < audio.duration - 2) audio.currentTime = deck.startAt;
+    deck.startAt = 0;
+  });
+  audio.addEventListener("ended", whenCurrent(() => {
+    setMusicPlaying(false);
+    playTrack(pickNextTrack());
+  }));
+  audio.addEventListener("error", whenCurrent(handleMusicTrackError));
+  audio.addEventListener("playing", whenCurrent(() => {
+    musicState.failures = 0;
+    scheduleMusicPreload();
+  }));
+  audio.addEventListener("play", whenCurrent(() => {
+    musicState.userPaused = false;
+    setMusicPlaying(true);
+    persistMusicState();
+  }));
+  audio.addEventListener("pause", whenCurrent(() => {
+    if (audio.ended || audio.error) return;
+    // Not paused by the game, so by a media key or the browser's own controls: the
+    // player's choice, same as pressing Pause. While leaving the page it means nothing.
+    if (!musicState.pausedByGame && !musicState.leavingPage) musicState.userPaused = true;
+    musicState.pausedByGame = false;
+    setMusicPlaying(false);
+    persistMusicState();
+  }));
+  audio.addEventListener("timeupdate", whenCurrent(() => {
+    refreshMusicProgressUI();
+    maybeStartMusicCrossfade();
+  }));
+  audio.addEventListener("loadedmetadata", whenCurrent(refreshMusicProgressUI));
+  audio.addEventListener("durationchange", whenCurrent(refreshMusicProgressUI));
+  musicState.decks.push(deck);
+  return deck;
+}
+
+function getMusicDecks() {
+  while (musicState.decks.length < 2) createMusicDeck();
+  return musicState.decks;
+}
+
+function loadMusicDeck(deck, track, startAt = 0) {
+  window.clearTimeout(deck.stopTimer);
+  if (deck.track === track && !deck.audio.error) {
+    // Preloaded, or played before.
+    if (deck.audio.readyState >= 1) deck.audio.currentTime = startAt;
+    else deck.startAt = startAt;
+  } else {
+    deck.audio.pause();
+    deck.track = track;
+    deck.startAt = startAt;
+    deck.audio.src = `music/${encodeURIComponent(track)}`;
+  }
+  if (deck.gain) fadeMusicDeck(deck, 0, 0);
+  else applyMusicMasterVolume();
+}
+
+function setMusicDeck(deck) {
+  musicState.deck = deck;
+  musicState.audio = deck.audio;
+  musicState.currentTrack = deck.track;
+  musicState.userSeekingProgress = false;
   refreshMusicTrackLabel();
   refreshMusicProgressUI();
-  musicUiHooks.onPlayStateChange?.(true);
-  persistMusicState();
+}
+
+function setMusicPlaying(playing) {
+  musicState.playing = playing;
+  musicUiHooks.onPlayStateChange?.(playing);
+}
+
+function playMusicDeck(fadeSeconds = MUSIC_SKIP_FADE_S) {
+  const { deck } = musicState;
+  if (!deck) return;
+  musicState.userPaused = false;
+  musicState.pausedByGame = false;
+  musicState.mixer?.context.resume?.().catch(() => {});
+  fadeMusicDeck(deck, getMusicTrackGain(deck.track), fadeSeconds);
   const requestId = ++musicPlayRequestId;
-  const promise = audio.play();
-  if (promise && typeof promise.catch === "function") {
-    promise.catch(() => {
-      if (requestId !== musicPlayRequestId) return;
-      musicState.playing = false;
-      musicUiHooks.onPlayStateChange?.(false);
-    });
+  deck.audio.play()?.catch(() => {
+    // Autoplay blocked (the unlock listener retries) or the file failed (see "error").
+    if (requestId === musicPlayRequestId) setMusicPlaying(!deck.audio.paused && !deck.audio.error);
+  });
+}
+
+function playTrack(track, fadeSeconds = MUSIC_SKIP_FADE_S) {
+  if (!track) return;
+  const decks = getMusicDecks();
+  const previous = musicState.deck;
+  const deck = decks.find((entry) => entry !== previous);
+  loadMusicDeck(deck, track);
+  setMusicDeck(deck);
+  if (previous) {
+    if (previous.gain && !previous.audio.paused) {
+      fadeMusicDeck(previous, 0, fadeSeconds);
+      previous.stopTimer = window.setTimeout(() => previous.audio.pause(), fadeSeconds * 1000);
+    } else {
+      previous.audio.pause();
+    }
   }
+  playMusicDeck(fadeSeconds);
+  persistMusicState();
+}
+
+function maybeStartMusicCrossfade() {
+  const { deck } = musicState;
+  if (!deck?.gain || deck.audio.paused || musicState.userSeekingProgress) return;
+  const { duration, currentTime } = deck.audio;
+  if (!Number.isFinite(duration) || duration < MUSIC_CROSSFADE_S * 4) return;
+  const left = duration - currentTime;
+  if (left > MUSIC_CROSSFADE_S) return;
+  playTrack(pickNextTrack(), Math.max(MUSIC_SKIP_FADE_S, left));
+}
+
+function scheduleMusicPreload() {
+  window.clearTimeout(musicState.preloadTimer);
+  musicState.preloadTimer = window.setTimeout(() => {
+    const spare = musicState.decks.find((entry) => entry !== musicState.deck);
+    const track = peekNextTrack();
+    if (spare && spare.audio.paused && track && spare.track !== track) loadMusicDeck(spare, track);
+  }, MUSIC_PRELOAD_DELAY_MS);
+}
+
+function handleMusicTrackError() {
+  console.warn("Music track failed to load:", musicState.currentTrack);
+  musicState.failures += 1;
+  // Several in a row means the connection is gone, not the file. Play tries again.
+  if (musicState.userPaused || musicState.failures >= Math.min(MUSIC_MAX_FAILURES, MUSIC_TRACKS.length)) {
+    musicState.failures = 0;
+    setMusicPlaying(false);
+    return;
+  }
+  playTrack(pickNextTrack());
 }
 
 function startMusic(trackOverride = null) {
-  if (!musicState.enabled) return;
-  // Honor a user's prior "pause" intent across init races and auto-restart
-  // callbacks (e.g. the resume-from-storage path racing with
-  // enableTitleScreenMusic, the recursive after-tracks-load callback below,
-  // the preload `canplaythrough` listener, and the audio `ended` handler).
-  // An explicit `trackOverride` indicates a user action (prev/next/playTrack
-  // with a specific track) and is allowed to override.
-  if (musicState.userPaused && !trackOverride) return;
-  if (musicState.playing && !trackOverride) return;
-  if (!trackOverride && musicState.audio && musicState.audio.src) {
-    const audio = musicState.audio;
-    if (audio.paused && !audio.ended) {
-      musicState.playing = true;
-      musicState.userPaused = false;
-      musicUiHooks.onPlayStateChange?.(true);
-      const requestId = musicPlayRequestId;
-      const promise = audio.play();
-      if (promise && typeof promise.catch === "function") {
-        promise.catch(() => {
-          if (requestId !== musicPlayRequestId) return;
-          musicState.playing = false;
-          musicUiHooks.onPlayStateChange?.(false);
-        });
-      }
-      return;
-    }
-  }
-  if (!MUSIC_TRACKS.length) {
-    loadMusicTrackList().then((tracks) => {
-      if (!tracks.length) return;
-      if (musicState.enabled && !musicState.playing) {
-        startMusic();
-      }
-    });
+  if (trackOverride) {
+    playTrack(trackOverride);
     return;
   }
-  const track = trackOverride || pickNextTrack();
-  if (!track) return;
-  playTrack(track);
+  // Honor a user's prior "pause" across init races and restarts. An explicit
+  // `trackOverride` is a user action (prev/next) and is allowed to override.
+  if (musicState.userPaused || musicState.playing) return;
+  const hasTrackReady = () => {
+    const { deck } = musicState;
+    return !!deck?.track && !deck.audio.error && !deck.audio.ended;
+  };
+  if (hasTrackReady()) {
+    playMusicDeck();
+    return;
+  }
+  loadMusicTrackList().then((tracks) => {
+    // Boot asks twice; the first may have loaded a track (or resumed one) in the meantime.
+    if (!tracks.length || musicState.playing || musicState.userPaused || hasTrackReady()) return;
+    playTrack(pickNextTrack());
+  });
+}
+
+function pauseMusicForGame() {
+  const { deck } = musicState;
+  if (!deck || deck.audio.paused) return;
+  musicState.pausedByGame = true;
+  deck.audio.pause();
 }
 
 function stopMusic() {
-  const audio = musicState.audio;
-  if (!audio) return;
-  musicState.playing = false;
+  if (!musicState.deck) return;
+  pauseMusicForGame();
   musicState.userPaused = false;
-  musicUiHooks.onPlayStateChange?.(false);
-  audio.pause();
-  audio.currentTime = 0;
+  setMusicPlaying(false);
+  musicState.audio.currentTime = 0;
 }
 
 function pauseMusic() {
-  const audio = musicState.audio;
-  if (!audio) return;
-  musicState.playing = false;
   musicState.userPaused = true;
-  musicUiHooks.onPlayStateChange?.(false);
-  audio.pause();
+  setMusicPlaying(false);
+  musicState.deck?.audio.pause();
+  persistMusicState();
 }
 
-function updateMusicEnablement() {
-  // Music is always enabled now; the helper still exists as the resume / autoplay-unlock entry point.
-  musicState.enabled = true;
-  const enabled = true;
-  if (enabled) {
-    const hasPausedTrack = !!(musicState.audio?.src && musicState.audio.paused && !musicState.audio.ended);
-    if (!MUSIC_TRACKS.length) {
-      loadMusicTrackList().then((tracks) => {
-        if (tracks.length && musicState.enabled && !musicState.playing && !musicState.userPaused) {
-          startMusic();
-        }
-        preloadFirstMusicTrack();
-      });
-      return;
-    }
-    if (!musicState.preloadedFirst) {
-      preloadFirstMusicTrack();
-    }
-    if (!musicState.playing && !musicState.userPaused && !hasPausedTrack) {
-      startMusic();
-    } else if (musicState.audio) {
-      musicState.audio.volume = musicState.volume;
-      if (musicState.audio.paused && !musicState.userPaused) {
-        musicState.playing = true;
-        musicUiHooks.onPlayStateChange?.(true);
-        const requestId = musicPlayRequestId;
-        const promise = musicState.audio.play();
-        if (promise && typeof promise.catch === "function") {
-          promise.catch(() => {
-            if (requestId !== musicPlayRequestId) return;
-            musicState.playing = false;
-            musicUiHooks.onPlayStateChange?.(false);
-          });
-        }
-      }
-    }
-  } else {
-    // Mute: pause without resetting currentTime so unmuting resumes from the same spot.
-    if (musicState.audio && !musicState.audio.paused) {
-      musicState.audio.pause();
-    }
-    if (musicState.playing) {
-      musicState.playing = false;
-      musicUiHooks.onPlayStateChange?.(false);
-    }
+// Back to the start of the track, or to the one before it when pressed near the start.
+function playPreviousMusic() {
+  const { audio } = musicState;
+  if (audio && audio.currentTime > MUSIC_RESTART_AFTER_S) {
+    audio.currentTime = 0;
+    musicState.userPaused = false;
+    startMusic();
+    return;
   }
+  startMusic(pickPreviousTrack());
 }
 
-function preloadFirstMusicTrack() {
-  return loadMusicTrackList().then((tracks) => {
-    if (musicState.preloaded || musicState.preloadedFirst || !tracks.length) return;
-    if (!musicState.order.length) {
-      musicState.order = shuffleOrder(tracks);
-      musicState.idx = -1;
-    }
-    const track = musicState.order[0];
-    if (!track) return;
-    musicState.preloadedFirst = true;
-    const audio = new Audio();
-    audio.preload = "auto";
-    audio.src = `music/${encodeURIComponent(track)}`;
-    if (!musicState.firstTrackListenerAttached) {
-      musicState.firstTrackListenerAttached = true;
-      audio.addEventListener("canplaythrough", () => {
-        if (!musicState.playing) {
-          startMusic();
-        }
-      }, { once: true });
-    }
-    audio.load();
-    musicState.preloadedClips = [audio];
-  }).catch(() => {});
+function setMusicVolume(volume) {
+  musicState.volume = Math.min(1, Math.max(0, Number(volume) || 0));
+  persistVolume(MUSIC_VOLUME_KEY, musicState.volume);
+  // Moving the slider is how players expect to undo a mute.
+  if (musicState.muted) setMusicMuted(false);
+  else applyMusicMasterVolume();
 }
 
-function preloadMusicTracks() {
-  return loadMusicTrackList().then((tracks) => {
-    if (musicState.preloaded || !tracks.length) return;
-    musicState.preloaded = true;
-    musicState.preloadedFirst = true;
-    musicState.preloadedClips.length = 0;
-    tracks.forEach((track, idx) => {
-      const audio = new Audio();
-      audio.preload = "auto";
-      audio.src = `music/${encodeURIComponent(track)}`;
-      if (idx === 0 && !musicState.firstTrackListenerAttached) {
-        musicState.firstTrackListenerAttached = true;
-        audio.addEventListener("canplaythrough", () => {
-          if (!musicState.playing) {
-            updateMusicEnablement();
-          }
-        }, { once: true });
-      }
-      audio.load();
-      musicState.preloadedClips.push(audio);
-    });
-  }).catch(() => {});
+function setMusicMuted(muted) {
+  musicState.muted = !!muted;
+  persistToggle(MUSIC_MUTED_KEY, musicState.muted);
+  applyMusicMasterVolume();
+  musicUiHooks.onMuteChange?.(musicState.muted);
+}
+
+// A hidden tab goes quiet, and picks up where it was when the player comes back.
+function handleMusicVisibilityChange() {
+  if (document.hidden) {
+    if (!musicState.playing) return;
+    musicState.pausedByHiding = true;
+    fadeMusicDeck(musicState.deck, 0, MUSIC_SKIP_FADE_S);
+    window.setTimeout(() => {
+      if (document.hidden && musicState.pausedByHiding) pauseMusicForGame();
+    }, MUSIC_SKIP_FADE_S * 1000);
+    return;
+  }
+  if (!musicState.pausedByHiding) return;
+  musicState.pausedByHiding = false;
+  if (!musicState.userPaused) playMusicDeck(MUSIC_CROSSFADE_S);
 }
 
 const MUSIC_STATE_KEY = "frtd.musicState.v1";
@@ -2510,51 +2625,15 @@ function resumeMusicFromStorage() {
     return false;
   }
   if (!data?.track || typeof data.currentTime !== "number") return false;
-  if (!Array.isArray(MUSIC_TRACKS) || !MUSIC_TRACKS.includes(data.track)) return false;
-  if (!musicState.order.length) {
-    musicState.order = shuffleOrder(MUSIC_TRACKS);
-  }
-  const idx = musicState.order.indexOf(data.track);
-  if (idx >= 0) {
-    musicState.idx = idx;
-  } else {
-    musicState.order.unshift(data.track);
-    musicState.idx = 0;
-  }
-  musicState.preloadedFirst = true;
-  const audio = ensureMusicAudio();
-  audio.src = `music/${encodeURIComponent(data.track)}`;
-  audio.volume = musicState.volume;
-  musicState.currentTrack = data.track;
-  musicState.playing = false;
+  if (!MUSIC_TRACKS.includes(data.track)) return false;
+  const order = shuffleOrder(MUSIC_TRACKS).filter((track) => track !== data.track);
+  musicState.order = [data.track, ...order];
+  musicState.idx = 0;
+  const [deck] = getMusicDecks();
+  loadMusicDeck(deck, data.track, data.currentTime);
+  setMusicDeck(deck);
   musicState.userPaused = !data.playing;
-  refreshMusicTrackLabel();
-  refreshMusicProgressUI();
-  musicUiHooks.onPlayStateChange?.(false);
-  const requestId = ++musicPlayRequestId;
-  const applySeekAndPlay = () => {
-    if (requestId !== musicPlayRequestId) return;
-    try { audio.currentTime = data.currentTime; } catch (_) { /* metadata not ready */ }
-    refreshMusicProgressUI();
-    if (data.playing) {
-      musicState.playing = true;
-      musicUiHooks.onPlayStateChange?.(true);
-      const promise = audio.play();
-      if (promise && typeof promise.catch === "function") {
-        promise.catch(() => {
-          // Autoplay blocked; the unlock listener will retry on first user gesture.
-          if (requestId !== musicPlayRequestId) return;
-          musicState.playing = false;
-          musicUiHooks.onPlayStateChange?.(false);
-        });
-      }
-    }
-  };
-  if (audio.readyState >= 1) {
-    applySeekAndPlay();
-  } else {
-    audio.addEventListener("loadedmetadata", applySeekAndPlay, { once: true });
-  }
+  if (data.playing) playMusicDeck(MUSIC_CROSSFADE_S);
   return true;
 }
 
@@ -4968,13 +5047,13 @@ function getSettlementSnapOffset(kind = "small") {
 
 const HOME_BUILD_COSTS = {
   reconUnit: { chits: 10, components: 1, food: 12, water: 12 },
-  vehicleUnit: { chits: 20, gas: 10, food: 12, water: 12, wood: 5, components: 5 },
+  vehicleUnit: { chits: 20, gas: 8, food: 12, water: 12, wood: 2, components: 4 },
   trainUnit: { chits: 10, components: 1 },
   levelUpUnit: { chits: 10, components: 1 },
   levelUpVehicle: { chits: 20, components: 2 },
   weaponUpgrade: { chits: 20, components: 1, wood: 1 },
   weaponUpgradeVehicle: { chits: 20, components: 1, wood: 1 },
-  baseLevelTwo: { chits: 30, food: 10, water: 10, wood: 10 },
+  baseLevelTwo: { chits: 30, food: 10, water: 10, wood: 8 },
   baseLevelThree: { chits: 30, components: 5, food: 5, water: 5, wood: 10 },
   solarPanel: CONFIG.crafting.solarPanel.cost,
   binocs: { components: 10, wood: 1, chits: 2 },
@@ -5325,7 +5404,7 @@ function showMissionCompleteOverlay() {
         ? Number(advanced.unitSpeedSlider)
         : null;
       const turnsTaken = Math.max(0, turns - 1);
-      const scoreEntry = { difficultyKey, durationMs, hardcore, turnsTaken };
+      const scoreEntry = { difficultyKey, durationMs, hardcore, turnsTaken, growthPoints: getRunGrowthPoints(state) };
       if (smallSettlementCount != null) scoreEntry.smallSettlementCount = smallSettlementCount;
       if (unitSpeedSlider != null) scoreEntry.unitSpeedSlider = unitSpeedSlider;
       const score = computeRunScore(scoreEntry);
@@ -5972,7 +6051,8 @@ class RangerSquad {
 }
 
 function getUnitMaxAp(unit) {
-  const base = 5;
+  const startAp = BALANCING.unitStartInventory;
+  const base = (startAp[unit?.type] || startAp.soldier).ap;
   const bonus = unit?.apBonus || 0;
   return base + Math.max(0, bonus);
 }
@@ -6052,6 +6132,7 @@ class GameState {
     this.largeSettlementSceneSuppressUntil = 0;
     this.forceFullApNextTurn = false;
     this.fastTravelTooltipSeen = false;
+    this.packNoticesOn = !hasSeenFieldNotice("pack");
     this.ensureBaseRanger();
     this.hasStartedTurns = false;
     this.endTurnInFlight = false;
@@ -6392,6 +6473,10 @@ class GameState {
     } finally {
       this.endTurnInFlight = false;
       refreshEndTurnButtonAvailability();
+      // A unit stopped by the traps last turn is still at the dam: offer it again.
+      if (mapSceneInstance && getActiveRangerUnit(this)?.damSuppressed?.turn != null) {
+        mapSceneInstance.pendingSettlementOverlapCheck = true;
+      }
     }
   }
 
@@ -6774,6 +6859,8 @@ const encounterOverlayState = {
   offscreen: null,
   encounterTimerId: null,
   encounterTimerEta: null,
+  // Time left on the countdown when the unit stopped; the next march resumes from it.
+  encounterTimerCarryMs: null,
   encounterUnitId: null,
   resizeListenerAttached: false,
   pendingResize: false,
@@ -6929,6 +7016,44 @@ const battleOverlayState = {
   diceReadyPromise: null,
   exitEnabled: false,
   eventsGuarded: false,
+};
+const damOverlayState = {
+  overlayEl: null,
+  canvas: null,
+  ctx: null,
+  messageEl: null,
+  titleEl: null,
+  returnBtn: null,
+  image: null,
+  ready: false,
+  active: false,
+  effect: null,
+  badgeFadeStart: null,
+  badgeFadeDuration: 0,
+  badgeFadeRafId: null,
+  loadPromise: null,
+  offscreen: null,
+  resizeListenerAttached: false,
+  pendingResize: false,
+  returnListenerAttached: false,
+  diceWrapper: null,
+  diceHost: null,
+  diceValueEl: null,
+  diceGlowEl: null,
+  diceFace: 1,
+  rolling: false,
+  rollRafId: null,
+  rollTimeout: null,
+  rollId: 0,
+  messageTimeout: null,
+  clickListenerAttached: false,
+  diceScene: null,
+  diceRenderer: null,
+  diceReadyPromise: null,
+  exitEnabled: false,
+  eventsGuarded: false,
+  damId: null,
+  won: false,
 };
 const storyOverlayState = {
   overlayEl: null,
@@ -7286,7 +7411,7 @@ function showTitleScreen() {
   }
   buildTitleShaderGame();
   moveMusicWidgetIntoTitle();
-  enableTitleScreenMusic();
+  startMusic();
   revealTitleScreenUiIfReady();
   scheduleTitleBasemapWarmup();
 }
@@ -7813,6 +7938,7 @@ function scheduleTitleBasemapWarmup() {
 
 const STATIC_SCENE_TITLES = {
   battle: "Enemies!",
+  dam: "The Dam",
   poi: "Loot!",
   random: "An Oddity!",
   camp: "Camp!",
@@ -7908,12 +8034,13 @@ const largeSettlementOverlayState = {
   shopTop: 0,
   shopSuppressClickUntil: 0,
 };
-const DICE_SOUND_OVERLAYS = [campOverlayState, poiOverlayState, randomOverlayState, battleOverlayState];
+const DICE_SOUND_OVERLAYS = [campOverlayState, poiOverlayState, randomOverlayState, battleOverlayState, damOverlayState];
 const SCENE_OVERLAY_STATES = {
   camp: campOverlayState,
   poi: poiOverlayState,
   random: randomOverlayState,
   battle: battleOverlayState,
+  dam: damOverlayState,
 };
 const STORY_DEFAULT_TIMINGS = {
   imageFadeInMs: 3000,
@@ -9177,6 +9304,7 @@ function isAnySceneOverlayActive() {
     || poiOverlayState.active
     || randomOverlayState.active
     || battleOverlayState.active
+    || damOverlayState.active
     || settlementOverlayState.active
     || largeSettlementOverlayState.active
     || storyOverlayState.active
@@ -9189,6 +9317,7 @@ function isOtherSceneLocked(current) {
     poiOverlayState,
     randomOverlayState,
     battleOverlayState,
+    damOverlayState,
     settlementOverlayState,
     largeSettlementOverlayState,
   ];
@@ -9199,12 +9328,13 @@ function isOtherSceneLocked(current) {
 // hideAllSceneOverlays alone leaves the encounter splash up, refuses to close a scene
 // whose roll is still pending, and leaves the encounter movement lock set.
 function teardownScenesForStateSwap() {
+  hideFieldNotice();
   cancelEncounterTimer();
   if (mapSceneInstance?.clearEncounterPreview) {
     mapSceneInstance.clearEncounterPreview();
   }
   if (encounterOverlayState.active) toggleEncounterOverlay(false);
-  [campOverlayState, poiOverlayState, randomOverlayState, battleOverlayState].forEach((sceneState) => {
+  [campOverlayState, poiOverlayState, randomOverlayState, battleOverlayState, damOverlayState].forEach((sceneState) => {
     // Bumping rollId orphans an in-flight roll so its outcome is never applied.
     sceneState.rollId = (sceneState.rollId || 0) + 1;
     sceneState.rolling = false;
@@ -9226,6 +9356,7 @@ function hideAllSceneOverlays(exceptState = null) {
   if (poiOverlayState.active && exceptState !== poiOverlayState) togglePoiOverlay(false);
   if (randomOverlayState.active && exceptState !== randomOverlayState) toggleRandomOverlay(false);
   if (battleOverlayState.active && exceptState !== battleOverlayState) toggleBattleOverlay(false);
+  if (damOverlayState.active && exceptState !== damOverlayState) toggleDamOverlay(false);
   if (storyOverlayState.active) stopIntroStory();
   if (settlementOverlayState.active && exceptState !== settlementOverlayState) {
     setOverlayExitEnabled(settlementOverlayState, true);
@@ -9851,8 +9982,54 @@ function parseRollBonusExpression(value) {
   return terms;
 }
 
+// The base backs its units in the field: +1 per level above 1 on every encounter roll.
+const ENCOUNTER_ROLL_CONTEXTS = new Set(["camp", "poi", "random", "battle"]);
+const VEHICLE_BATTLE_ROLL_BONUS = 4;
+
+// Exploring a dam draws on everything a run has built, so it has its own bonuses.
+const DAM_ROLL_TARGET = 15;
+const DAM_ROLL_BONUS = {
+  weaponMax: 5,
+  perBaseLevel: 2,
+  baseMax: 4,
+  settlementsPerPoint: 2,
+  settlementMax: 4,
+  vehicle: 4,
+};
+
+function countPlayerSettlements(state) {
+  const owned = (entry) => entry?.owner === "player" && entry.id !== "home";
+  return (state?.nodes || []).filter(owned).length + (state?.smallSettlements || []).filter(owned).length;
+}
+
+function getDamBonusSources(state, unit) {
+  const rules = DAM_ROLL_BONUS;
+  const test = damOverlayState.test || {};
+  const weapon = test.weapon ?? Math.trunc(unit?.rollBonus || 0);
+  const weaponLevel = test.weapon === undefined ? getWeaponUpgradeIndex(unit?.weaponFrameIndex) : test.weapon + 1;
+  const baseLevel = test.base ?? (state?.baseLevel || 1);
+  const settlements = test.settlements ?? countPlayerSettlements(state);
+  const vehicle = test.vehicle ?? isVehicleUnit(unit);
+  const sources = [
+    { label: "Weapon", value: Math.min(rules.weaponMax, weapon), detail: `level ${weaponLevel}` },
+    { label: "Base", value: Math.min(rules.baseMax, (baseLevel - 1) * rules.perBaseLevel), detail: `level ${baseLevel}` },
+    { label: "Settlements", value: Math.min(rules.settlementMax, Math.floor(settlements / rules.settlementsPerPoint)), detail: `${settlements} held` },
+    { label: "Vehicle", value: vehicle ? rules.vehicle : 0, detail: vehicle ? "driving" : "on foot" },
+  ];
+  if (state?.globalRollBonus) sources.push({ label: "Global", value: state.globalRollBonus, detail: "" });
+  return sources;
+}
+
 function getRollBonusSources({ state, unit, context } = {}) {
+  if (context === "dam") return getDamBonusSources(state, unit);
   const sources = [];
+  const baseLevel = state?.baseLevel || 1;
+  if (baseLevel > 1 && ENCOUNTER_ROLL_CONTEXTS.has(context)) {
+    sources.push({ label: "Base", value: baseLevel - 1 });
+  }
+  if (context === "battle" && isVehicleUnit(unit)) {
+    sources.push({ label: "Vehicle", value: VEHICLE_BATTLE_ROLL_BONUS });
+  }
   if (unit?.rollBonus && context !== "poi") {
     sources.push({ label: "Weapon", value: unit.rollBonus });
   }
@@ -9963,7 +10140,8 @@ function applyRollModifiers(baseRoll, { state, unit, context, rngFn = Math.rando
   const evaluation = evaluateRollBonus(terms, rngFn);
   const totalBonus = difficultyRaw + evaluation.total;
   const unclamped = baseRoll + totalBonus;
-  const finalRoll = Math.max(1, Math.min(20, Math.floor(unclamped)));
+  // Penalties stop at 2: only a natural 1 is a critical failure.
+  const finalRoll = Math.max(2, Math.min(20, Math.floor(unclamped)));
   const normalizedExpression = normalizeBonusExpression(evaluation.expression);
   return {
     baseRoll,
@@ -10070,6 +10248,10 @@ function overlayStateByScene(sceneKey) {
   if (key === "battle") {
     if (typeof document !== "undefined") ensureBattleOverlayElements();
     return battleOverlayState;
+  }
+  if (key === "dam") {
+    if (typeof document !== "undefined") ensureDamOverlayElements();
+    return damOverlayState;
   }
   if (key === "settlement") {
     if (typeof document !== "undefined") ensureSettlementOverlayElements();
@@ -10745,6 +10927,20 @@ function ensureBattleOverlayElements() {
   });
 }
 
+function ensureDamOverlayElements() {
+  const ready = ensureSceneOverlayElements(damOverlayState, "dam", {
+    onReturnClick: handleDamReturnClick,
+    onResize: drawDamFrame,
+  });
+  if (ready && !damOverlayState.actionsEl) {
+    damOverlayState.actionsEl = document.getElementById("damActions");
+    damOverlayState.briefingEl = document.getElementById("damBriefing");
+    document.getElementById("damExploreBtn")?.addEventListener("click", handleDamExploreClick);
+    document.getElementById("damRetreatBtn")?.addEventListener("click", handleDamRetreatClick);
+  }
+  return ready;
+}
+
 function sizeEncounterCanvas() {
   if (!encounterOverlayState.canvas || !encounterOverlayState.overlayEl) return null;
   const rect = encounterOverlayState.overlayEl.getBoundingClientRect
@@ -10951,10 +11147,14 @@ function drawEncounterFrame(pixelSize = 1, vignetteAlpha = 1, timestamp = null) 
   encounterOverlayState.effect = eff;
 }
 
-function cancelEncounterTimer({ preservePending = false } = {}) {
+function cancelEncounterTimer({ preservePending = false, keepRemaining = false } = {}) {
   if (encounterOverlayState.encounterTimerId) {
     clearTimeout(encounterOverlayState.encounterTimerId);
+    if (keepRemaining) {
+      encounterOverlayState.encounterTimerCarryMs = Math.max(0, encounterOverlayState.encounterTimerEta - performance.now());
+    }
   }
+  if (!keepRemaining) encounterOverlayState.encounterTimerCarryMs = null;
   encounterOverlayState.encounterTimerId = null;
   encounterOverlayState.encounterTimerEta = null;
   const previewActive = !!(
@@ -11030,13 +11230,13 @@ function startEncounterTimer() {
     : null;
   if (!candidateUnit) candidateUnit = getActiveRangerUnit(state);
   if (state && candidateUnit && isUnitNearAnySettlement(state, candidateUnit)) {
-    cancelEncounterTimer();
+    cancelEncounterTimer({ keepRemaining: true });
     return;
   }
   ensurePendingEncounter(pickNextSceneKey(sceneSelectionWeights));
   if (!pendingEncounter.sceneKey) return;
-  const delaySeconds = sampleEncounterDelaySeconds();
-  const delayMs = delaySeconds * 500;
+  const delayMs = encounterOverlayState.encounterTimerCarryMs ?? sampleEncounterDelaySeconds() * 500;
+  encounterOverlayState.encounterTimerCarryMs = null;
   encounterOverlayState.encounterTimerEta = performance.now() + delayMs;
   encounterOverlayState.encounterTimerId = setTimeout(triggerEncounterFromTimer, delayMs);
 }
@@ -11045,7 +11245,8 @@ function updateEncounterTimerFromMovement(isMoving) {
   if (isMoving) {
     startEncounterTimer();
   } else {
-    cancelEncounterTimer();
+    // Stopping pauses the countdown. Resetting it here let short hops avoid every encounter.
+    cancelEncounterTimer({ keepRemaining: true });
   }
 }
 
@@ -11185,11 +11386,19 @@ const DICE_BOX_CUSTOM_COLORSET = {
 };
 const DICE_BOX_LIGHT_INTENSITY = 0.9;
 const DICE_BOX_BASE_COLOR = "#182214";
+const SFX_VOLUME_KEY = "sfxVolume";
+let sfxVolume = null;
+
+// Players from before the two were split keep the level they had set for both.
 function getSfxVolume01() {
-  const v = (typeof musicState !== "undefined" && musicState && Number.isFinite(musicState.volume))
-    ? musicState.volume
-    : DEFAULT_MUSIC_VOLUME;
-  return Math.min(1, Math.max(0, v));
+  if (sfxVolume === null) sfxVolume = readStoredVolume(SFX_VOLUME_KEY) ?? musicState.volume;
+  return sfxVolume;
+}
+
+function setSfxVolume(volume) {
+  sfxVolume = Math.min(1, Math.max(0, Number(volume) || 0));
+  persistVolume(SFX_VOLUME_KEY, sfxVolume);
+  applySoundSettingsToDiceScenes(true);
 }
 function getDiceSfxVolume() {
   return Math.round(getSfxVolume01() * 100);
@@ -11377,6 +11586,124 @@ function attachDiceAudioLoader(box) {
   box._audioDebugPatched = true;
 }
 
+// The dice library hard-codes the number size and a hairline outline, so the die faces are
+// repainted here: larger numbers, a thicker outline, and a slight glow of their own so
+// they stay readable on the shaded sides.
+// The d6 faces are plain and flat, so they get a lighter touch than the d20.
+// tiltDeg and x are the library's own, which match how it lays the texture on each face.
+const DICE_NUMBER_STYLE = {
+  d6: { scale: 1.06, outlinePx: 14, glow: 0, tiltDeg: 0, x: 1 },
+  d20: { scale: 1.12, outlinePx: 28, glow: 0.2, tiltDeg: -7.5, x: 0.98 },
+};
+
+function paintDieFace(canvas, { shape, background, ink, outline, art = null, artMode = "source-over", label }) {
+  const ctx = canvas.getContext("2d");
+  const size = canvas.width;
+  const half = size / 2;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = background;
+  ctx.fillRect(0, 0, size, size);
+  if (art) {
+    ctx.globalCompositeOperation = artMode;
+    ctx.drawImage(art, 0, 0, size, size);
+    ctx.globalCompositeOperation = "source-over";
+  }
+  const style = DICE_NUMBER_STYLE[shape];
+  ctx.translate(half, half);
+  ctx.rotate(style.tiltDeg * Math.PI / 180);
+  ctx.translate(-half, -half);
+  const fontSize = (size / 3) * style.scale;
+  const x = half * style.x;
+  const y = half + 10;
+  ctx.font = `${fontSize}pt Arial`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  // Underlined so 6 and 9 can be told apart.
+  const underline = label === "6" || label === "9"
+    ? [x - fontSize * 0.3, y + fontSize * 0.6, fontSize * 0.6, fontSize * 0.1]
+    : null;
+  if (outline) {
+    ctx.strokeStyle = outline;
+    ctx.lineWidth = style.outlinePx;
+    ctx.strokeText(label, x, y);
+    if (underline) ctx.strokeRect(...underline);
+  }
+  ctx.fillStyle = ink;
+  ctx.fillText(label, x, y);
+  if (underline) ctx.fillRect(...underline);
+}
+
+function applyDiceNumberStyle(box) {
+  const factory = box?.DiceFactory;
+  if (!factory || factory.__diceNumberStyle) return;
+  if (typeof factory.createTextMaterial !== "function" || typeof factory.createMaterials !== "function") return;
+  factory.__diceNumberStyle = true;
+  const baseCreateText = factory.createTextMaterial.bind(factory);
+  const baseCreateMaterials = factory.createMaterials.bind(factory);
+  const glowTextures = {};
+
+  factory.createTextMaterial = (die, labels, index, size, margin, texture, ink, outline, background, cache) => {
+    const face = baseCreateText(die, labels, index, size, margin, texture, ink, outline, background, cache);
+    const shape = die?.shape;
+    const label = labels?.[index];
+    const canvas = face?.composite?.image;
+    // The library caches faces, so each one is only repainted once.
+    if (!DICE_NUMBER_STYLE[shape] || !label || !canvas?.getContext || face.__numberPainted) return face;
+    face.__numberPainted = true;
+    const textured = !!texture?.texture && texture.name !== "none";
+    paintDieFace(canvas, {
+      shape,
+      background,
+      ink,
+      outline: outline === "none" ? DICE_BOX_CUSTOM_COLORSET.outline : outline,
+      art: textured ? texture.texture : null,
+      artMode: texture?.composite || "source-over",
+      label,
+    });
+    face.composite.anisotropy = 8;
+    face.composite.needsUpdate = true;
+    if (face.bump?.image?.getContext) {
+      paintDieFace(face.bump.image, {
+        shape,
+        background: "#ffffff",
+        ink: "#000000",
+        outline: "#000000",
+        art: textured ? (texture.bump || null) : null,
+        label,
+      });
+      face.bump.needsUpdate = true;
+    }
+    const glowKey = `${shape}:${label}`;
+    if (DICE_NUMBER_STYLE[shape].glow && !glowTextures[glowKey]) {
+      const mask = document.createElement("canvas");
+      mask.width = canvas.width;
+      mask.height = canvas.height;
+      paintDieFace(mask, { shape, background: "#000000", ink: "#ffffff", outline: null, label });
+      const glow = new face.composite.constructor(mask);
+      glow.anisotropy = 8;
+      glowTextures[glowKey] = glow;
+    }
+    return face;
+  };
+
+  factory.createMaterials = (die, ...rest) => {
+    const materials = baseCreateMaterials(die, ...rest);
+    const style = DICE_NUMBER_STYLE[die?.shape];
+    if (!style?.glow) return materials;
+    materials.forEach((material, index) => {
+      const glow = glowTextures[`${die.shape}:${die.labels[index]}`];
+      if (!glow || !material.emissive) return;
+      material.emissiveMap = glow;
+      material.emissive.set(factory.label_color_rand || "#ffffff");
+      material.emissiveIntensity = style.glow;
+    });
+    return materials;
+  };
+}
+
 class DiceBoxRenderer {
   constructor() {
     this.box = null;
@@ -11441,6 +11768,7 @@ class DiceBoxRenderer {
         return null;
       }
       await initFn.call(this.box);
+      applyDiceNumberStyle(this.box);
       this.initDurationMs = nowMs() - initStart;
       logDiceWarmup(`encounter dice init`, this.initDurationMs);
       await this.ensureSoundsLoaded();
@@ -12064,7 +12392,7 @@ function showTriDiceOverlay({ mode = "default", onComplete = null } = {}) {
 
 function buildSmallSettlementColorSets() {
   return [
-    { id: "settle-chits", name: "settle-chits", background: "#f3c14b", foreground: "#1a1205", outline: "black", edge: "#f3c14b", texture: { name: "none" } },
+    { id: "settle-chits", name: "settle-chits", background: "#f3c14b", foreground: "#ffffff", outline: "black", edge: "#f3c14b", texture: { name: "none" } },
     { id: "settle-food", name: "settle-food", background: "#3dbb5f", foreground: "#ffffff", outline: "black", edge: "#3dbb5f", texture: { name: "none" } },
     { id: "settle-water", name: "settle-water", background: "#3da5ff", foreground: "#ffffff", outline: "black", edge: "#3da5ff", texture: { name: "none" } },
   ];
@@ -12213,6 +12541,7 @@ async function ensureSmallSettlementDiceBox() {
     await initFn.call(box);
     logDiceWarmup("small settlement dice init", nowMs() - initStart);
     patchSmallSettlementDiceBox(box, buildSmallSettlementColorSets());
+    applyDiceNumberStyle(box);
     refreshStandaloneDiceBoxLayout(box, host);
     settlementOverlayState.diceBox = box;
     return box;
@@ -12303,7 +12632,7 @@ function handleSettlementOverlayClick() {
 function buildLargeSettlementColorSets() {
   return [
     { id: "large-gas", name: "large-gas", background: "#d84a3a", foreground: "#ffffff", outline: "black", edge: "#d84a3a", texture: { name: "none" } },
-    { id: "large-components", name: "large-components", background: "#9aa3a8", foreground: "#1a1a1a", outline: "black", edge: "#9aa3a8", texture: { name: "none" } },
+    { id: "large-components", name: "large-components", background: "#9aa3a8", foreground: "#ffffff", outline: "black", edge: "#9aa3a8", texture: { name: "none" } },
     { id: "large-wood", name: "large-wood", background: "#a56a3a", foreground: "#ffffff", outline: "black", edge: "#a56a3a", texture: { name: "none" } },
   ];
 }
@@ -12470,6 +12799,7 @@ async function ensureLargeSettlementDiceBox() {
     await initFn.call(box);
     logDiceWarmup("large settlement dice init", nowMs() - initStart);
     patchLargeSettlementDiceBox(box, buildLargeSettlementColorSets());
+    applyDiceNumberStyle(box);
     refreshStandaloneDiceBoxLayout(box, host);
     largeSettlementOverlayState.diceBox = box;
     return box;
@@ -13434,6 +13764,11 @@ function ensureBattleDiceScene() {
   return ensureDiceSceneForOverlay(battleOverlayState, "battleDiceHost");
 }
 
+function ensureDamDiceScene() {
+  if (!ensureDamOverlayElements()) return Promise.resolve(null);
+  return ensureDiceSceneForOverlay(damOverlayState, "damDiceHost");
+}
+
 let dicePreloadStarted = false;
 let diceSettlementPreloadStarted = false;
 
@@ -13760,6 +14095,24 @@ function loadBattleImage() {
       });
   }
   return battleOverlayState.loadPromise;
+}
+
+function loadDamImage() {
+  if (damOverlayState.image) return Promise.resolve(damOverlayState.image);
+  if (!damOverlayState.loadPromise) {
+    damOverlayState.loadPromise = loadImageElement("assets/end.jpg")
+      .then((img) => {
+        damOverlayState.image = img;
+        damOverlayState.ready = true;
+        return img;
+      })
+      .catch((err) => {
+        damOverlayState.loadPromise = null;
+        console.warn("Dam splash failed to load", err);
+        throw err;
+      });
+  }
+  return damOverlayState.loadPromise;
 }
 
 function settlementImagePath(state, name) {
@@ -14169,6 +14522,11 @@ function drawBattleFrame() {
   drawStaticOverlayFrame(battleOverlayState, { vignetteStrength: 1, fillColor: "rgba(5, 8, 5, 0.94)", sceneKey: "battle" });
 }
 
+function drawDamFrame() {
+  if (!ensureDamOverlayElements()) return;
+  drawStaticOverlayFrame(damOverlayState, { vignetteStrength: 1, fillColor: "rgba(5, 8, 5, 0.94)", sceneKey: "dam", drawBadge: false });
+}
+
 function drawSettlementOverlayFrame(state, pixelSize = 1, vignetteAlpha = 1, timestamp = null) {
   if (!state?.ctx) return;
   const dims = sizeOverlayCanvasFor(state);
@@ -14505,6 +14863,23 @@ async function toggleBattleOverlay(show) {
     diceEnsure: ensureBattleDiceScene,
     messageDelay: 220,
     sceneKey: "battle",
+  });
+}
+
+async function toggleDamOverlay(show) {
+  await toggleStaticOverlay(damOverlayState, show, {
+    ensureElements: ensureDamOverlayElements,
+    loadImage: loadDamImage,
+    sizeCanvas: () => sizeOverlayCanvasFor(damOverlayState),
+    drawFrame: drawDamFrame,
+    resetUI: resetDamUi,
+    cancelEffect: () => {
+      cancelOverlayRollState(damOverlayState);
+      applyOverlayDiceGlow(damOverlayState, false);
+    },
+    diceEnsure: ensureDamDiceScene,
+    messageDelay: 220,
+    sceneKey: "dam",
   });
 }
 
@@ -15070,6 +15445,173 @@ function handleBattleReturnClick(evt) {
   openSquadPaneForReturn(getGlobalGameState());
 }
 
+// ── Dam scene ── the final roll. Reaching a dam opens it; only getting past its traps ends the run.
+const DAM_LOSS_OUTCOME = "food,-6;water,-6;ap,min";
+
+function pickDamText(kind) {
+  // Never the same line twice in a row.
+  const lines = (window.ContentLibrary?.Dam?.[kind] || []).filter((line) => line !== damOverlayState.lastText);
+  damOverlayState.lastText = lines[Math.floor(Math.random() * lines.length)] || "";
+  return damOverlayState.lastText;
+}
+
+// The lowest face that wins. A natural 20 always does and a natural 1 never does.
+function getDamRollNeeded(state, unit) {
+  const difficulty = Number.isFinite(state?.difficulty) ? Math.trunc(state.difficulty) : DEFAULT_ROLL_DIFFICULTY;
+  const bonus = getDamBonusSources(state, unit).reduce((sum, source) => sum + source.value, 0);
+  return Math.max(2, Math.min(20, DAM_ROLL_TARGET - difficulty - bonus));
+}
+
+function resetDamUi() {
+  resetOverlayDiceUI(damOverlayState, pickDamText("intro"));
+  damOverlayState.won = false;
+  damOverlayState.returnBtn.classList.add("hidden");
+  damOverlayState.actionsEl?.classList.remove("hidden");
+  renderDamBriefing();
+}
+
+function renderDamBriefing() {
+  const host = damOverlayState.briefingEl;
+  const state = getGlobalGameState();
+  if (!host || !state) return;
+  const unit = getActiveRangerUnit(state);
+  const difficulty = Number.isFinite(state.difficulty) ? Math.trunc(state.difficulty) : DEFAULT_ROLL_DIFFICULTY;
+  const needed = getDamRollNeeded(state, unit);
+  const signed = (value) => (value < 0 ? `−${-value}` : `+${value}`);
+  const rows = [...getDamBonusSources(state, unit), { label: "Difficulty", value: difficulty, detail: `turn ${state.turn}` }];
+  const total = rows.reduce((sum, row) => sum + row.value, 0);
+  const addText = (parent, className, text) => {
+    const el = document.createElement("span");
+    el.className = className;
+    el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  };
+  host.innerHTML = "";
+  host.classList.remove("hidden");
+  addText(host, "dam-bonuses-title", "Roll bonuses");
+  const list = document.createElement("div");
+  list.className = "dam-bonuses";
+  for (const { label, value, detail } of rows) {
+    const item = addText(list, "dam-bonus", "");
+    if (value > 0) item.classList.add("is-positive");
+    if (value < 0) item.classList.add("is-negative");
+    addText(item, "dam-bonus-label", label);
+    addText(item, "dam-bonus-value", signed(value));
+    addText(item, "dam-bonus-detail", detail);
+  }
+  // The total to reach never changes; the bonus is what moves the odds.
+  const target = document.createElement("div");
+  target.className = "dam-target";
+  target.textContent = `Roll ${DAM_ROLL_TARGET} or higher to take over the dam. Your bonus: ${signed(total)} (${(21 - needed) * 5}% chance)`;
+  host.append(list, target);
+}
+
+function openDamScene(state, dam, test = null) {
+  haltSquadMovementForEncounter();
+  damOverlayState.damId = dam.id;
+  damOverlayState.test = test;
+  const opened = toggleDamOverlay(true);
+  if (damOverlayState.active && damOverlayState.titleEl) damOverlayState.titleEl.textContent = dam.name || "The Dam";
+  return opened;
+}
+
+// Dev panel and console: opens the dam scene from anywhere on the map, for example
+//   testDam()                                 the run as it stands
+//   testDam({ roll: 20 })                     force the die
+//   testDam({ weapon: 5, base: 3, settlements: 8, vehicle: true })
+// The values only affect this one scene. The result is real: a loss costs supplies, a win ends the run.
+function testDam(options = {}) {
+  if (!isDevPanelAllowed()) return "Not available in this build.";
+  const state = getGlobalGameState();
+  if (!state?.dams?.length || titleScreenState.visible) return "Start a game first.";
+  if (isRunOver(state)) return "This run is over. Start a new game first.";
+  if (isTransientSceneActive()) return "Close the open scene first.";
+  const limits = { roll: [1, 20], weapon: [0, 5], base: [1, 3], settlements: [0, 99] };
+  const test = {};
+  for (const [key, [min, max]] of Object.entries(limits)) {
+    if (Number.isFinite(options[key])) test[key] = Math.max(min, Math.min(max, Math.trunc(options[key])));
+  }
+  if (typeof options.vehicle === "boolean") test.vehicle = options.vehicle;
+  openDamScene(state, state.dams[0], test);
+  return "Dam scene opened.";
+}
+
+function handleDamExploreClick(evt) {
+  evt?.stopPropagation?.();
+  if (!damOverlayState.active || damOverlayState.rolling || isEncounterRollLocked()) return;
+  rollOverlayDice(damOverlayState, {
+    sceneKey: "dam",
+    messageRolling: "You head inside...",
+    messageResultPrefix: "You rolled ",
+    onResult: handleDamRollResult,
+  });
+  if (!damOverlayState.rolling) return;
+  damOverlayState.actionsEl?.classList.add("hidden");
+  damOverlayState.briefingEl?.classList.add("hidden");
+}
+
+async function handleDamRollResult(rollInfo) {
+  const overlay = damOverlayState;
+  const state = getGlobalGameState();
+  const unit = getActiveRangerUnit(state);
+  const { rollId } = overlay;
+  const isStale = () => !overlay.active || overlay.rollId !== rollId;
+  overlay.won = rollInfo.finalRoll >= DAM_ROLL_TARGET;
+  if (!overlay.won) {
+    applyBattleOutcome(DAM_LOSS_OUTCOME, "Lost to the traps");
+    // The unit is spent for this turn; the dam is offered again on the next one.
+    if (unit) unit.damSuppressed = { id: overlay.damId, turn: state.turn };
+  }
+  await wait(ROLL_TO_NARRATIVE_DELAY_MS);
+  if (isStale()) return;
+  await displaySceneNarrative("dam", pickDamText(overlay.won ? "win" : "lose"));
+  if (isStale()) return;
+  if (!overlay.won) await displaySceneOutcome("dam", DAM_LOSS_OUTCOME);
+  if (isStale()) return;
+  setSceneBonusLine("dam", rollInfo.bonusLine);
+  if (rollInfo.baseRoll !== rollInfo.finalRoll) {
+    await animateOverlayDiceBonusTransition(overlay, rollInfo.baseRoll, rollInfo.finalRoll, rollId, rollInfo.bonusTotal);
+    if (isStale()) return;
+  }
+  overlay.returnBtn.textContent = overlay.won ? "Enter the valley" : "Back to map";
+  overlay.returnBtn.classList.remove("hidden");
+  setOverlayExitEnabled(overlay, true);
+}
+
+function closeDamScene() {
+  setOverlayExitEnabled(damOverlayState, true);
+  toggleDamOverlay(false);
+}
+
+function handleDamRetreatClick(evt) {
+  evt?.stopPropagation?.();
+  if (!damOverlayState.active || damOverlayState.rolling || isEncounterRollLocked()) return;
+  const state = getGlobalGameState();
+  const unit = getActiveRangerUnit(state);
+  // Quiet until the unit steps away from the dam and comes back.
+  if (unit) unit.damSuppressed = { id: damOverlayState.damId, turn: null };
+  closeDamScene();
+  state?.logger?.log(`${unit?.callsign || "Rangers"} turned back from the dam. Step away and return to try again.`);
+  openSquadPaneForReturn(state);
+}
+
+function handleDamReturnClick(evt) {
+  evt?.stopPropagation?.();
+  if (!damOverlayState.active || !damOverlayState.exitEnabled) return;
+  const state = getGlobalGameState();
+  const { won } = damOverlayState;
+  closeDamScene();
+  if (!won) {
+    state?.logger?.log("Booby traps stopped the unit from taking over the dam. It can try again next turn.");
+    openSquadPaneForReturn(state);
+    return;
+  }
+  state.missionComplete = true;
+  cancelEncounterTimer();
+  showMissionCompleteOverlay();
+}
+
 // Resource icon conversion
 function iconForResource(key) {
   return RESOURCE_ICONS[key] || "?";
@@ -15110,7 +15652,7 @@ function ensureRangerHasResourceTypes(unit) {
 }
 
 // Apply battle outcome to ranger unit inventory
-function applyBattleOutcome(outcomeStr) {
+function applyBattleOutcome(outcomeStr, logLabel = "Battle outcome") {
   if (!outcomeStr || outcomeStr.trim() === "") return;
 
   const gameState = getGlobalGameState();
@@ -15175,7 +15717,7 @@ function applyBattleOutcome(outcomeStr) {
     const changesText = Object.entries(totalChanges)
       .map(([r, a]) => `${iconForResource(r)} ${formatBattleOutcomeAmount(r, a)} ${r}`)
       .join(", ");
-    gameState.logger.log(`Battle outcome: ${changesText}`);
+    gameState.logger.log(`${logLabel}: ${changesText}`);
   }
 
   renderResources(gameState);
@@ -15224,7 +15766,7 @@ function buildOutcomeText(outcomeStr) {
   const resourceDisplay = Object.entries(outcomeObj).map(([resource, amount]) => {
     const icon = iconForResource(resource);
     if (amount === "max" || amount === "min") {
-      return `${icon} ${amount} ${resource}`;
+      return `${icon} ${amount === "min" ? "no" : amount} ${resource}${amount === "min" ? " left" : ""}`;
     }
     const sign = amount >= 0 ? "+" : "";
     return `${icon} ${sign}${amount} ${resource}`;
@@ -15509,6 +16051,7 @@ function ensureDiceSceneForState(state) {
   if (state === poiOverlayState) return ensurePoiDiceScene();
   if (state === randomOverlayState) return ensureRandomDiceScene();
   if (state === battleOverlayState) return ensureBattleDiceScene();
+  if (state === damOverlayState) return ensureDamDiceScene();
   return null;
 }
 
@@ -15532,7 +16075,7 @@ function rollOverlayDice(state, { sceneKey = null, messageRolling = "rolling..."
   }
   const gameState = mapSceneInstance?.gameState || getGlobalGameState();
   const unit = gameState ? getActiveRangerUnit(gameState) : null;
-  const baseRoll = rollDeterministicDie(20);
+  const baseRoll = state.test?.roll ?? rollDeterministicDie(20);
   const rollInfo = applyRollModifiers(baseRoll, { state: gameState, unit, context: sceneKey });
   const naturalFace = rollInfo.baseRoll;
   const finalFace = rollInfo.finalRoll;
@@ -16075,24 +16618,30 @@ function setEndTurnUiLocked(locked) {
   });
 }
 
-function isEndTurnBlockedByEncounter() {
+// True while an encounter or an un-rolled settlement scene has to be played out first.
+function isSceneAwaitingResolution() {
   if (encounterOverlayState?.active) return true;
   if (campOverlayState?.active) return true;
   if (poiOverlayState?.active) return true;
   if (randomOverlayState?.active) return true;
   if (battleOverlayState?.active) return true;
+  if (damOverlayState?.active) return true;
   if (TRI_DICE_STATE?.rolling) return true;
-  if (isMenuPauseActive()) return true;
   if (isEncounterTransitionActive()) return true;
   if (settlementOverlayState?.active && !settlementOverlayState.exitEnabled) return true;
   if (largeSettlementOverlayState?.active && !largeSettlementOverlayState.exitEnabled) return true;
   return false;
 }
 
+function isEndTurnBlockedByEncounter() {
+  return isMenuPauseActive() || isSceneAwaitingResolution();
+}
+
 function refreshEndTurnButtonAvailability() {
   const state = getGlobalGameState();
   const inFlight = !!(state && state.endTurnInFlight);
   setEndTurnUiLocked(isEndTurnBlockedByEncounter() || inFlight);
+  refreshReplayTourButtons();
 }
 
 async function closeAllScreensForEndTurn() {
@@ -16257,6 +16806,18 @@ function setHomeBaseTourGlow(state, enabled) {
   return true;
 }
 
+// Replayed mid-run, the tour may have nobody at home to show. A unit in the field is then
+// shown read-only: its loadout must not become a way to move supplies remotely.
+function openTourLoadout(unit, state) {
+  if (!unit?.id) return;
+  openLoadout(unit.id);
+  if (isUnitAtHome(unit, state) && isUnitIdle(unit)) return;
+  const applyBtn = document.getElementById("homeLoadoutApplyBtn");
+  if (!applyBtn) return;
+  applyBtn.disabled = true;
+  applyBtn.onclick = null;
+}
+
 function applyTourStepBehavior(step, state) {
   if (!step) return;
   clearTourPulse();
@@ -16323,9 +16884,7 @@ function applyTourStepBehavior(step, state) {
     const units = state?.rangerUnits || [];
     const unit = units.find((entry) => entry && isUnitAtHome(entry, state) && isUnitIdle(entry) && !entry.isDead)
       || units.find((entry) => entry && !entry.isDead);
-    if (unit?.id) {
-      openLoadout(unit.id);
-    }
+    openTourLoadout(unit, state);
     return;
   }
   if (step.id === "home-deploy") {
@@ -16340,9 +16899,7 @@ function applyTourStepBehavior(step, state) {
         unit = units.find((entry) => entry && isUnitAtHome(entry, state) && isUnitIdle(entry) && !entry.isDead)
           || units.find((entry) => entry && !entry.isDead);
       }
-      if (unit?.id) {
-        openLoadout(unit.id);
-      }
+      openTourLoadout(unit, state);
     }
     const deployBtn = document.querySelector(".home-unit-actions .secondary");
     if (deployBtn) {
@@ -16405,11 +16962,38 @@ function renderTourStep() {
   updateTourNavControls();
 }
 
-function startOnboardingTour() {
+function canReplayOnboardingTour(state = getGlobalGameState()) {
+  if (!state || isRunOver(state) || state.endTurnInFlight) return false;
+  if (tourState.active || tourState.pendingStart || !tourState.steps.length) return false;
+  return !isMapEndTurnTransitionActive() && !isSceneAwaitingResolution();
+}
+
+function refreshReplayTourButtons() {
+  const enabled = canReplayOnboardingTour();
+  document.querySelectorAll(".replay-tour-btn").forEach((btn) => {
+    btn.disabled = !enabled;
+  });
+}
+
+// Runs the tour again on request, from How to Play or the Menu. Leaves the player's
+// "don't show this again" setting as it is.
+async function replayOnboardingTour() {
+  const state = getGlobalGameState();
+  if (!canReplayOnboardingTour(state)) return;
+  const reopenSquadPane = !!state.squadSelected && !state.squadPaneClosed;
+  closeMapPanes(state, { keepSelection: true });
+  haltSquadMovementForEncounter();
+  await closeAllScreensForEndTurn();
+  if (!canReplayOnboardingTour(state)) return;
+  startOnboardingTour({ force: true });
+  tourState.reopenSquadPane = reopenSquadPane;
+}
+
+function startOnboardingTour({ force = false } = {}) {
   const { overlay, skipToggle } = getTourElements();
   if (!overlay) return;
   if (tourState.active) return;
-  if (readStoredToggle(TOUR_SKIP_KEY, false)) return;
+  if (!force && readStoredToggle(TOUR_SKIP_KEY, false)) return;
   if (!tourState.steps.length) return;
   tourState.active = true;
   tourState.index = 0;
@@ -16437,6 +17021,11 @@ function endOnboardingTour() {
   closeEndTurnTooltip();
   setHomeBaseTourGlow(tourState.gameState, false);
   hideTourSpotlight();
+  if (tourState.reopenSquadPane && !isAnySceneOverlayActive()) {
+    openSquadPaneForReturn(getGlobalGameState());
+  }
+  tourState.reopenSquadPane = false;
+  refreshReplayTourButtons();
 }
 
 function setupOnboardingTour(state) {
@@ -16658,6 +17247,7 @@ function tryTriggerSceneRoll(event) {
     { state: poiOverlayState, handler: handlePoiOverlayClick },
     { state: randomOverlayState, handler: handleRandomOverlayClick },
     { state: battleOverlayState, handler: handleBattleOverlayClick },
+    { state: damOverlayState, handler: handleDamExploreClick },
   ];
   for (const { state, handler } of encounterScenes) {
     if (!state?.active) continue;
@@ -16677,6 +17267,7 @@ function tryTriggerBackToMap(event) {
     poiOverlayState,
     randomOverlayState,
     battleOverlayState,
+    damOverlayState,
     settlementOverlayState,
     largeSettlementOverlayState,
   ];
@@ -17189,7 +17780,7 @@ function buildHomeBaseItems(state) {
       label: "Assemble Vehicle Unit",
       category: "Personnel",
       cost: vehicleCost,
-      subtitle: "Tear up the wasteland from the safety of a vehicle.",
+      subtitle: "Tear up the wasteland from the safety of a vehicle. Fast, 7 AP, +4 in battles and at the dams.",
       owned: false,
       disabled: !canBuildVehicle || atUnitCap || !canAffordCost(state, vehicleCost),
       cta: "Buy",
@@ -17898,7 +18489,6 @@ function resetHomeLoadoutPanel() {
   const title = document.getElementById("homeLoadoutTitle");
   const win = document.getElementById("homeLoadoutWindow");
   const applyBtn = document.getElementById("homeLoadoutApplyBtn");
-  const unloadBtn = document.getElementById("homeLoadoutUnloadBtn");
   const unitsPanel = document.getElementById("homeBaseUnitsPanel");
   const largeSettlementOverlay = document.getElementById("largeSettlementOverlay");
   if (title) title.textContent = "Loadout";
@@ -17909,10 +18499,6 @@ function resetHomeLoadoutPanel() {
   if (applyBtn) {
     applyBtn.disabled = true;
     applyBtn.onclick = null;
-  }
-  if (unloadBtn) {
-    unloadBtn.disabled = true;
-    unloadBtn.onclick = null;
   }
 }
 
@@ -18332,10 +18918,9 @@ function openLoadout(unitId) {
   const list = document.getElementById("homeLoadoutList");
   const title = document.getElementById("homeLoadoutTitle");
   const applyBtn = document.getElementById("homeLoadoutApplyBtn");
-  const unloadBtn = document.getElementById("homeLoadoutUnloadBtn");
   const unitsPanel = document.getElementById("homeBaseUnitsPanel");
   const largeSettlementOverlay = document.getElementById("largeSettlementOverlay");
-  if (!win || !list || !title || !applyBtn || !unloadBtn) return;
+  if (!win || !list || !title || !applyBtn) return;
   list.innerHTML = "";
   const header = document.createElement("div");
   header.className = "home-loadout-header";
@@ -18351,13 +18936,6 @@ function openLoadout(unitId) {
   if (unitsPanel) unitsPanel.classList.add("loadout-open");
   if (largeSettlementOverlay) largeSettlementOverlay.classList.add("loadout-open");
   applyBtn.disabled = false;
-  unloadBtn.disabled = false;
-  if (!unloadBtn.dataset.tooltipBound) {
-    const showTipOnce = () => showUnloadTooltipOnce(unloadBtn);
-    unloadBtn.addEventListener("mouseenter", showTipOnce);
-    unloadBtn.addEventListener("focus", showTipOnce);
-    unloadBtn.dataset.tooltipBound = "true";
-  }
   const pending = {};
   for (const key of RESOURCE_KEYS) {
     const row = document.createElement("div");
@@ -18452,30 +19030,10 @@ function openLoadout(unitId) {
     renderHomeBaseUnits(state);
     resetHomeLoadoutPanel();
   };
-  unloadBtn.onclick = () => {
-    const payload = {};
-    let moved = 0;
-    for (const key of ["gas", "wood", "components"]) {
-      // Whole units only, so the stockpile stays integral; the fraction stays in the unit.
-      const held = Math.max(0, Number(unit.inventory?.[key]) || 0);
-      const amount = Math.floor(held);
-      if (amount <= 0) continue;
-      payload[key] = amount;
-      unit.inventory[key] = held - amount;
-      moved += amount;
-    }
-    if (!moved) return;
-    state.resources.add(payload);
-    ensureRangerHasResourceTypes(unit);
-    state.clampUnitInventory(unit);
-    renderResources(state);
-    renderHomeBaseUnits(state);
-    if (state.logger) {
-      state.logger.log(`${unit.callsign || "Ranger"} unloaded scavenged resources to base.`);
-    }
-    openLoadout(unit.id);
-  };
 }
+
+// Marks fast travel destinations in the squad orders list.
+const FAST_TRAVEL_ICON = "🚁";
 
 function renderFastTravelTooltip(targetEl) {
   if (!targetEl) return;
@@ -18527,44 +19085,6 @@ function bindFastTravelHoverRepeat(btn) {
     }, FAST_TRAVEL_HOVER_REPEAT_MS);
   });
   btn.addEventListener("mouseleave", clear);
-}
-
-const UNLOAD_TOOLTIP_SESSION_KEY = "frtd.unloadTooltipSeen.v1";
-
-function hasSeenUnloadTooltip() {
-  if (typeof window === "undefined" || !window.sessionStorage) return false;
-  return window.sessionStorage.getItem(UNLOAD_TOOLTIP_SESSION_KEY) === "true";
-}
-
-function markUnloadTooltipSeen() {
-  if (typeof window === "undefined" || !window.sessionStorage) return;
-  window.sessionStorage.setItem(UNLOAD_TOOLTIP_SESSION_KEY, "true");
-}
-
-function showUnloadTooltipOnce(targetEl) {
-  if (!targetEl || hasSeenUnloadTooltip()) return;
-  markUnloadTooltipSeen();
-  const text = targetEl.getAttribute("data-tooltip") || "Transfer scavenged resources to base (gas, wood, components).";
-  let tip = document.getElementById("homeLoadoutUnloadTooltip");
-  if (!tip) {
-    tip = document.createElement("div");
-    tip.id = "homeLoadoutUnloadTooltip";
-    tip.className = "fast-travel-tooltip visible";
-    document.body.appendChild(tip);
-  }
-  tip.textContent = text;
-  tip.style.maxWidth = "420px";
-  tip.style.width = "420px";
-  tip.classList.add("visible");
-  const rect = targetEl.getBoundingClientRect();
-  const left = Math.min(window.innerWidth - 16, Math.max(16, rect.left + rect.width * 0.5));
-  const top = Math.max(12, rect.top - 10);
-  tip.style.left = `${left}px`;
-  tip.style.top = `${top}px`;
-  tip.style.transform = "translate(-50%, -100%)";
-  window.setTimeout(() => {
-    tip.classList.remove("visible");
-  }, 2600);
 }
 
 function updateSquadWindow(state) {
@@ -18653,8 +19173,39 @@ function updateSquadWindow(state) {
       ? '<div class="empty">No towns in range. Gather more gas.</div>'
       : '<div class="empty">No towns in range.</div>';
   } else {
-    for (const option of options) {
-      if (fastTravelIds.has(option.id)) continue;
+    const marchOptions = options.filter((option) => !fastTravelIds.has(option.id));
+    const addSectionLabel = (text) => {
+      const label = document.createElement("div");
+      label.className = "squad-move-label";
+      label.textContent = text;
+      list.appendChild(label);
+    };
+    if (fastTravelTargets.length) {
+      addSectionLabel("Fast Travel");
+      // Home is the jump that matters most (unload, resupply, upgrade): keep it on top.
+      const homeFirst = [...fastTravelTargets].sort((a, b) => (b.id === "home") - (a.id === "home"));
+      for (const target of homeFirst) {
+        const btn = document.createElement("button");
+        btn.className = "fast-travel";
+        const label = document.createElement("span");
+        label.className = "fast-travel-label";
+        label.textContent = `${FAST_TRAVEL_ICON} ${target.name || "Settlement"}`;
+        btn.appendChild(label);
+        btn.onmouseenter = () => showFastTravelTooltip(state, btn);
+        bindFastTravelHoverRepeat(btn);
+        btn.onclick = () => issueFastTravelOrder(state, target);
+        if (target.id === "home") {
+          btn.classList.add("fast-travel-home");
+          const hint = document.createElement("span");
+          hint.className = "fast-travel-home-hint";
+          hint.textContent = "Unload & resupply";
+          btn.appendChild(hint);
+        }
+        list.appendChild(btn);
+      }
+      if (marchOptions.length) addSectionLabel("March");
+    }
+    for (const option of marchOptions) {
       const btn = document.createElement("button");
       if (usesGas) {
         const costText = option.cost.toFixed(1).replace(/\.0$/, "");
@@ -18663,15 +19214,6 @@ function updateSquadWindow(state) {
         btn.textContent = option.node.name;
       }
       btn.onclick = () => issueMarchOrderToNode(state, option.node);
-      list.appendChild(btn);
-    }
-    for (const target of fastTravelTargets) {
-      const btn = document.createElement("button");
-      btn.className = "fast-travel";
-      btn.textContent = `⚡ ${target.name || "Settlement"}`;
-      btn.onmouseenter = () => showFastTravelTooltip(state, btn);
-      bindFastTravelHoverRepeat(btn);
-      btn.onclick = () => issueFastTravelOrder(state, target);
       list.appendChild(btn);
     }
   }
@@ -19497,6 +20039,17 @@ async function bootGameSession(state, options = {}) {
         if (devCampToggle) devCampToggle.checked = false;
       };
     }
+    const damTests = {
+      devShowDamBtn: {},
+      devShowDamMaxBtn: { weapon: 5, base: 3, settlements: 8, vehicle: true },
+      devShowDamWinBtn: { roll: 20 },
+      devShowDamLoseBtn: { roll: 1 },
+    };
+    Object.entries(damTests).forEach(([id, options]) => {
+      const button = document.getElementById(id);
+      if (!button) return;
+      button.onclick = () => state.logger?.log(`Dev: ${testDam(options)}`);
+    });
     if (devStoryToggle) {
       devStoryToggle.checked = !!window.devStoryEnabled;
       devStoryToggle.onchange = (e) => {
@@ -19722,6 +20275,13 @@ async function bootGameSession(state, options = {}) {
       applyLiveScoreVisibility(visible);
     };
   }
+  const sfxVolumeSlider = document.getElementById("sfxVolumeSlider");
+  if (sfxVolumeSlider) {
+    // Stored on first run, so later changes to the music volume cannot move it.
+    setSfxVolume(getSfxVolume01());
+    sfxVolumeSlider.value = String(getSfxVolume01());
+    sfxVolumeSlider.oninput = () => setSfxVolume(sfxVolumeSlider.value);
+  }
   const quitToMenuBtn = document.getElementById("quitToMenuBtn");
   if (quitToMenuBtn) {
     quitToMenuBtn.onclick = () => {
@@ -19746,7 +20306,7 @@ async function bootGameSession(state, options = {}) {
       requestAppQuit();
     };
   }
-  updateMusicEnablement();
+  startMusic();
   applySoundSettingsToDiceScenes(true);
   setupMusicWidgetControls();
   setupSaveWidget(state);
@@ -19769,6 +20329,11 @@ async function bootGameSession(state, options = {}) {
   if (closeHowToBtn) closeHowToBtn.onclick = closeHowTo;
   const closeHowToFooterBtn = document.getElementById("closeHowToFooterBtn");
   if (closeHowToFooterBtn) closeHowToFooterBtn.onclick = closeHowTo;
+  document.querySelectorAll(".replay-tour-btn").forEach((btn) => {
+    btn.onclick = () => {
+      void replayOnboardingTour();
+    };
+  });
   const upgradeBtn = document.getElementById("upgradeBtn");
   if (upgradeBtn) {
     upgradeBtn.onclick = () => {
@@ -19965,24 +20530,40 @@ async function bootGameSession(state, options = {}) {
     }
   }
 }
-let musicAutoplayUnlockAttached = false;
+// Browsers may refuse to play sound before the first click or key. Capture phase, because
+// the title screen and the scenes stop clicks from bubbling up to the document.
+function unlockMusicOnGesture() {
+  const events = ["pointerdown", "pointerup", "keydown"];
+  const unlock = (event) => {
+    const context = musicState.mixer?.context;
+    if (musicState.playing && (!context || context.state === "running")) {
+      events.forEach((name) => document.removeEventListener(name, unlock, true));
+      return;
+    }
+    // The player's own buttons do their own starting; doing it here too would turn the
+    // first press of Play into a pause.
+    if (event.target?.closest?.(".music-widget")) return;
+    if (musicState.playing) context.resume().catch(() => {});
+    else startMusic();
+  };
+  events.forEach((name) => document.addEventListener(name, unlock, true));
+}
+
 function startInitialMusicBeforeLoad() {
   if (typeof window === "undefined") return;
   loadMusicTrackList().then(() => {
-    if (resumeMusicFromStorage()) return;
-    preloadFirstMusicTrack();
+    if (!musicState.deck && !resumeMusicFromStorage()) startMusic();
+  });
+  window.addEventListener("pagehide", () => {
+    musicState.leavingPage = true;
+    persistMusicState();
+  });
+  window.addEventListener("pageshow", () => {
+    musicState.leavingPage = false;
   });
   window.addEventListener("beforeunload", persistMusicState);
-  window.addEventListener("pagehide", persistMusicState);
-  if (musicAutoplayUnlockAttached) return;
-  musicAutoplayUnlockAttached = true;
-  const unlock = () => {
-    document.removeEventListener("pointerdown", unlock);
-    document.removeEventListener("keydown", unlock);
-    updateMusicEnablement();
-  };
-  document.addEventListener("pointerdown", unlock, { once: true });
-  document.addEventListener("keydown", unlock, { once: true });
+  document.addEventListener("visibilitychange", handleMusicVisibilityChange);
+  unlockMusicOnGesture();
 }
 startInitialMusicBeforeLoad();
 
@@ -20851,6 +21432,156 @@ function getUnitPositionPct(state, unit) {
   return unit.positionPct;
 }
 
+const HOME_UNLOAD_LABELS = { wood: "wood", components: "components", gas: "gas", chits: "chits" };
+// Pocket money a unit keeps when it unloads, for settlement shops on the next trip.
+const HOME_UNLOAD_KEEP_CHITS = 10;
+
+// Resources a unit hands over in full on arrival at Outpost 06. Vehicles keep their gas: it is
+// what they move on.
+function getHomeUnloadKeys(unit) {
+  return isVehicleUnit(unit) ? ["wood", "components"] : ["wood", "components", "gas"];
+}
+
+// Unloads a unit once per trip, when it comes to rest at Outpost 06. Tracking the trip
+// (awayFromHome) keeps a loadout packed at home from being emptied before the unit leaves.
+function updateUnitHomeUnload(state, unit) {
+  if (!isUnitAtHome(unit, state)) {
+    unit.awayFromHome = true;
+    return;
+  }
+  if (!unit.awayFromHome || !isUnitIdle(unit)) return;
+  unit.awayFromHome = false;
+  unit.packNoticeShown = false;
+  unloadUnitAtHome(state, unit);
+}
+
+function unloadUnitAtHome(state, unit) {
+  const payload = {};
+  for (const key of [...getHomeUnloadKeys(unit), "chits"]) {
+    // Whole units only, so the stockpile stays integral; the fraction stays in the unit.
+    const held = Math.max(0, Number(unit.inventory?.[key]) || 0);
+    const amount = Math.floor(held) - (key === "chits" ? HOME_UNLOAD_KEEP_CHITS : 0);
+    if (amount <= 0) continue;
+    payload[key] = amount;
+    unit.inventory[key] = held - amount;
+  }
+  const keys = Object.keys(payload);
+  if (!keys.length) return;
+  const before = snapshotStockpileResources(state);
+  state.resources.add(payload);
+  renderResources(state);
+  animateEndTurnResourceDiffs(state, before);
+  const summary = keys.map((key) => `${payload[key]} ${HOME_UNLOAD_LABELS[key]}`).join(", ");
+  state.logger?.log(`${unit.callsign || "Ranger"} unloaded ${summary} at Outpost 06.`);
+  if (mapSceneInstance) mapSceneInstance.marchUiDirty = true;
+  const homeUi = document.getElementById("homeBaseUi");
+  if (homeUi && !homeUi.classList.contains("hidden")) {
+    renderHomeBaseUnits(state);
+    updateUpgradeWindow(state, document.getElementById("homeBuildList"));
+  }
+}
+
+// Prompts teach the first playthrough only, so what has been shown is remembered across
+// runs: { fastTravel: true, pack: true }.
+const FIELD_NOTICES_KEY = "frtd.fieldNoticesSeen.v1";
+let fieldNoticesSeen = null;
+
+function getFieldNoticesSeen() {
+  if (fieldNoticesSeen) return fieldNoticesSeen;
+  let stored = null;
+  try {
+    stored = JSON.parse(window.localStorage.getItem(FIELD_NOTICES_KEY));
+  } catch (_) {
+    // Storage unavailable or corrupt: remember for this session only.
+  }
+  fieldNoticesSeen = stored && typeof stored === "object" ? stored : {};
+  return fieldNoticesSeen;
+}
+
+function hasSeenFieldNotice(kind) {
+  return !!getFieldNoticesSeen()[kind];
+}
+
+function markFieldNoticeSeen(kind) {
+  const seen = getFieldNoticesSeen();
+  if (seen[kind]) return;
+  seen[kind] = true;
+  try {
+    window.localStorage.setItem(FIELD_NOTICES_KEY, JSON.stringify(seen));
+  } catch (_) {
+    // Storage unavailable: the in-memory copy still covers this session.
+  }
+}
+
+const FIELD_NOTICE_MS = 9000;
+const FIELD_NOTICE_CHECK_S = 0.25;
+const PACK_NOTICE_FILL_RATIO = 0.8;
+let fieldNoticeTimer = null;
+
+function showFieldNotice(state, text) {
+  const host = document.getElementById("mapContainer");
+  if (!host) return;
+  let el = document.getElementById("fieldNotice");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "fieldNotice";
+    el.className = "field-notice";
+    el.setAttribute("role", "status");
+    host.appendChild(el);
+  }
+  el.textContent = text;
+  el.classList.add("visible");
+  window.clearTimeout(fieldNoticeTimer);
+  fieldNoticeTimer = window.setTimeout(hideFieldNotice, FIELD_NOTICE_MS);
+  state.logger?.log(text);
+}
+
+function hideFieldNotice() {
+  window.clearTimeout(fieldNoticeTimer);
+  fieldNoticeTimer = null;
+  document.getElementById("fieldNotice")?.classList.remove("visible");
+}
+
+function ownsFastTravelSettlement(state) {
+  return (state?.nodes || []).some((node) => node?.owner === "player" && node.id !== "home")
+    || (state?.smallSettlements || []).some((settlement) => settlement?.owner === "player");
+}
+
+function getNearlyFullPackResource(unit) {
+  const limits = getUnitInventoryLimits(unit);
+  return getHomeUnloadKeys(unit).find(
+    (key) => (Number(unit.inventory?.[key]) || 0) >= limits[key] * PACK_NOTICE_FILL_RATIO
+  ) || null;
+}
+
+// Map-only prompts that teach the trip home: one on the first settlement ever captured,
+// and one per trip when a unit's pack is nearly full. The pack prompt stays on for the
+// rest of the run it first appears in, and is off in later runs.
+function updateFieldNotices(state) {
+  if (!state || fieldNoticeTimer) return;
+  if (isRunOver(state) || tourState.active || isTransientSceneActive() || isEncounterTransitionActive()) return;
+  const ownsSettlement = ownsFastTravelSettlement(state);
+  if (ownsSettlement && !hasSeenFieldNotice("fastTravel")) {
+    markFieldNoticeSeen("fastTravel");
+    showFieldNotice(state, "Settlement secured. Units at any settlement you own can fast travel to the others, or straight home to Outpost 06. Look under Fast Travel in the unit's orders.");
+    return;
+  }
+  if (!state.packNoticesOn) return;
+  for (const unit of state.rangerUnits || []) {
+    if (!unit.deployed || unit.isDead || !unit.awayFromHome || unit.packNoticeShown) continue;
+    const key = getNearlyFullPackResource(unit);
+    if (!key) continue;
+    unit.packNoticeShown = true;
+    markFieldNoticeSeen("pack");
+    const load = `${Math.floor(unit.inventory[key])}/${getUnitInventoryLimits(unit)[key]} ${HOME_UNLOAD_LABELS[key]}`;
+    let advice = "Head back to Outpost 06 to unload.";
+    if (isUnitAtPlayerSettlement(state, unit)) advice = "Fast travel to Outpost 06 to unload.";
+    else if (ownsSettlement) advice = "Reach a settlement you own, then fast travel to Outpost 06 to unload.";
+    showFieldNotice(state, `${unit.callsign || "Ranger"}'s pack is nearly full (${load}). ${advice}`);
+    return;
+  }
+}
+
 function isUnitIdle(unit) {
   return !!unit && !unit.isMoving && !unit.moveTargetPct;
 }
@@ -21678,14 +22409,6 @@ function preloadTitleShaderSource() {
   return titleScreenState.shaderReadyPromise;
 }
 
-function enableTitleScreenMusic() {
-  musicState.enabled = true;
-  const hasPausedTrack = !!(musicState.audio?.src && musicState.audio.paused && !musicState.audio.ended);
-  if (!musicState.playing && !musicState.userPaused && !hasPausedTrack) {
-    startMusic();
-  }
-}
-
 function setupMusicWidgetControls() {
   if (musicWidgetControlsAttached) return;
   const musicWidget = document.querySelector(".music-widget");
@@ -21705,9 +22428,7 @@ function setupMusicWidgetControls() {
 
   if (musicPrevBtn) {
     musicPrevBtn.addEventListener("click", () => {
-      const track = pickPreviousTrack();
-      if (!track) return;
-      startMusic(track);
+      playPreviousMusic();
     });
   }
   if (musicNextBtn) {
@@ -21723,7 +22444,7 @@ function setupMusicWidgetControls() {
         pauseMusic();
       } else {
         // Clicking play is an explicit user intent to resume; clear any
-        // persisted pause so the new startMusic guard doesn't reject it.
+        // persisted pause so the startMusic guard doesn't reject it.
         musicState.userPaused = false;
         startMusic();
       }
@@ -21734,15 +22455,19 @@ function setupMusicWidgetControls() {
     musicVolumeSlider.addEventListener("input", (event) => {
       const target = event.target;
       if (!(target instanceof HTMLInputElement)) return;
-      const nextVolume = Math.min(1, Math.max(0, parseFloat(target.value) || 0));
-      musicState.volume = nextVolume;
-      if (musicState.audio) {
-        musicState.audio.volume = nextVolume;
-      }
-      applySoundSettingsToDiceScenes(true);
-      persistMusicVolume(nextVolume);
+      setMusicVolume(target.value);
     });
   }
+  const musicMuteBtn = document.getElementById("musicMuteBtn");
+  const refreshMuteButton = (muted) => {
+    if (!musicMuteBtn) return;
+    musicMuteBtn.classList.toggle("is-muted", muted);
+    musicMuteBtn.setAttribute("aria-pressed", String(muted));
+    musicMuteBtn.title = muted ? "Unmute music" : "Mute music";
+  };
+  musicMuteBtn?.addEventListener("click", () => setMusicMuted(!musicState.muted));
+  musicUiHooks.onMuteChange = refreshMuteButton;
+  refreshMuteButton(musicState.muted);
   if (musicProgressSlider) {
     musicProgressSlider.addEventListener("input", (event) => {
       const target = event.target;
@@ -21754,10 +22479,11 @@ function setupMusicWidgetControls() {
       try { audio.currentTime = next; } catch (_) { /* seek may throw before metadata ready */ }
       refreshMusicProgressUI();
     });
-    musicProgressSlider.addEventListener("change", () => {
+    // "change" alone is not enough: it does not fire when the handle is let go where it started.
+    ["change", "pointerup", "blur"].forEach((name) => musicProgressSlider.addEventListener(name, () => {
       musicState.userSeekingProgress = false;
       persistMusicState();
-    });
+    }));
   }
   musicUiHooks.onPlayStateChange = (isPlaying) => {
     refreshPlayPauseIcon(isPlaying);
@@ -23868,7 +24594,14 @@ class MapScene extends Phaser.Scene {
       this.layoutEndTurnTransitionFx();
       return;
     }
-    if (!isMenuPauseActive()) this.tickSquadMovement(dt);
+    if (!isMenuPauseActive()) {
+      this.tickSquadMovement(dt);
+      this.fieldNoticeAccumulator = (this.fieldNoticeAccumulator || 0) + dt;
+      if (this.fieldNoticeAccumulator >= FIELD_NOTICE_CHECK_S) {
+        this.fieldNoticeAccumulator = 0;
+        updateFieldNotices(this.gameState);
+      }
+    }
     this.updateUnitMarkerVitals();
     this.syncSelectionGlow();
     const activeUnit = this.getActiveRangerUnit();
@@ -24023,6 +24756,7 @@ class MapScene extends Phaser.Scene {
         unit.moveTargetPct = null;
         continue;
       }
+      updateUnitHomeUnload(state, unit);
       const apLeft = typeof unit.inventory?.ap === "number" ? unit.inventory.ap : 0;
       const gasLeft = typeof unit.inventory?.gas === "number" ? unit.inventory.gas : 0;
       const usesGas = isVehicleUnit(unit);
@@ -25775,7 +26509,6 @@ function renderPhaserMap(state, scene) {
   // marker visibility/position handled above so overlap checks use current bounds
   maybeTriggerSmallSettlementSceneFromCollision(state, smallSettlementOverlapId);
   maybeTriggerLargeSettlementSceneFromCollision(state, largeSettlementOverlapId);
-  maybeTriggerDamCompletion(state);
   renderFogLayer(scene, state.visibility);
   drawOverlapDebugOverlay(scene, state);
 }
@@ -25940,7 +26673,7 @@ function checkSettlementOverlaps(state, scene, overrideUnit = null) {
   }
   maybeTriggerSmallSettlementSceneFromCollision(state, smallSettlementOverlapId);
   maybeTriggerLargeSettlementSceneFromCollision(state, largeSettlementOverlapId, activeUnit);
-  maybeTriggerDamCompletion(state, scene, unitOverlapCircle || unitBounds);
+  maybeTriggerDamScene(state, scene, unitOverlapCircle || unitBounds);
 }
 
 function getUnitOverlapCircle(state, scene, overrideUnit = null) {
@@ -25994,33 +26727,33 @@ function settlementOverlapPct(iconBounds, overlapShape) {
   return 0;
 }
 
-function maybeTriggerDamCompletion(state, scene = null, unitOverlapShape = null) {
-  if (!state || state.missionComplete || state.gameOver) return;
+function maybeTriggerDamScene(state, scene = null, unitOverlapShape = null) {
+  if (!state || isRunOver(state)) return;
   const activeUnit = getActiveRangerUnit(state);
   if (!activeUnit?.deployed || activeUnit.isDead) return;
   if (!scene || !unitOverlapShape) return;
   const width = scene.worldWidth || scene.scale?.width;
   const height = scene.worldHeight || scene.scale?.height;
   if (!width || !height) return;
-  for (const dam of state.dams || []) {
-    if (!dam?.pos) continue;
+  const reached = (state.dams || []).find((dam) => {
+    if (!dam?.pos) return false;
     const world = scene.pctToWorld ? scene.pctToWorld(dam.pos) : {
       x: (dam.pos.x / 100) * width,
       y: (dam.pos.y / 100) * height,
     };
     const visual = scene.damVisuals?.get?.(dam.id) || ensureDamVisual(scene, dam);
-    if (!visual?.icon) continue;
+    if (!visual?.icon) return false;
     visual.container.setPosition(world.x, world.y);
-    const iconBounds = visual.icon.getBounds();
-    const overlapPct = settlementOverlapPct(iconBounds, unitOverlapShape);
-    if (overlapPct >= SETTLEMENT_OVERLAP_THRESHOLD) {
-      state.missionComplete = true;
-      haltSquadMovementForEncounter();
-      cancelEncounterTimer();
-      showMissionCompleteOverlay();
-      return;
-    }
+    return settlementOverlapPct(visual.icon.getBounds(), unitOverlapShape) >= SETTLEMENT_OVERLAP_THRESHOLD;
+  });
+  const quiet = activeUnit.damSuppressed;
+  if (!reached) {
+    if (quiet) activeUnit.damSuppressed = null;
+    return;
   }
+  if (quiet?.id === reached.id && (quiet.turn === null || quiet.turn === state.turn)) return;
+  if (isTransientSceneActive() || isEncounterTransitionActive() || isMapEndTurnTransitionActive() || tourState.active) return;
+  openDamScene(state, reached);
 }
 
 function offsetOverlapBounds(bounds, offset = null) {
@@ -26768,6 +27501,7 @@ function issueFastTravelOrder(state, target) {
   } else {
     return;
   }
+  document.getElementById("fastTravelTooltip")?.classList.remove("visible");
   if (active.inventory) {
     active.inventory.ap = 0;
   }
